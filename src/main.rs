@@ -30,6 +30,7 @@ const MAX_CLOCK_SKEW_SECONDS: i64 = 300;
 struct Config {
     port: u16,
     target_url: String,
+    target_token: Option<String>,
     kick_client_id: String,
     kick_client_secret: String,
     broadcaster_ids: Vec<i64>,
@@ -55,6 +56,7 @@ impl Config {
         Ok(Self {
             port: env::var("PORT").unwrap_or_else(|_| "8080".into()).parse().map_err(|e| format!("invalid PORT: {e}"))?,
             target_url: env::var("TARGET_WEBHOOK_URL").map_err(|_| "TARGET_WEBHOOK_URL is required".to_string())?,
+            target_token: env::var("TARGET_WEBHOOK_TOKEN").ok().filter(|value| !value.trim().is_empty()),
             kick_client_id: env::var("KICK_CLIENT_ID").map_err(|_| "KICK_CLIENT_ID is required".to_string())?,
             kick_client_secret: env::var("KICK_CLIENT_SECRET").map_err(|_| "KICK_CLIENT_SECRET is required".to_string())?,
             broadcaster_ids,
@@ -73,6 +75,7 @@ struct AppState {
     pool: PgPool,
     client: reqwest::Client,
     target_url: String,
+    target_token: Option<String>,
     kick_client_id: String,
     kick_client_secret: String,
     broadcaster_ids: Vec<i64>,
@@ -125,6 +128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .user_agent(concat!("VoxyKick/", env!("CARGO_PKG_VERSION")))
             .build()?,
         target_url: config.target_url,
+        target_token: config.target_token,
         kick_client_id: config.kick_client_id,
         kick_client_secret: config.kick_client_secret,
         broadcaster_ids: config.broadcaster_ids,
@@ -235,7 +239,7 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
 
     if event_type == "livestream.status.updated" {
         match serde_json::from_value::<LiveStatus>(payload.clone()) {
-            Ok(live) if live.is_live => {
+            Ok(live) if live.is_live && state.broadcaster_ids.contains(&live.broadcaster.user_id) => {
                 let event_id = canonical_live_event_id(
                     live.broadcaster.user_id,
                     live.started_at.as_deref(),
@@ -372,11 +376,16 @@ fn canonical_live_event_id(broadcaster_id: i64, started_at: Option<&str>, fallba
 }
 
 async fn polling_worker(state: AppState) {
+    let mut interval_seconds = 30_u64;
     loop {
-        if let Err(err) = poll_active_streams(&state).await {
-            warn!(error = %err, "Kick API live-state reconciliation failed");
+        match poll_active_streams(&state).await {
+            Ok(()) => interval_seconds = 30,
+            Err(err) => {
+                warn!(error = %err, "Kick API live-state reconciliation failed");
+                interval_seconds = (interval_seconds * 2).min(300);
+            }
         }
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::time::sleep(Duration::from_secs(interval_seconds)).await;
     }
 }
 
@@ -392,8 +401,7 @@ async fn poll_active_streams(state: &AppState) -> Result<(), String> {
             .query(&params)
             .send().await.map_err(|e| format!("Kick livestream poll failed: {e}"))?;
         if !response.status().is_success() {
-            warn!(status = %response.status(), "Kick livestream poll returned a non-success status");
-            continue;
+            return Err(format!("Kick livestream poll returned {}", response.status()));
         }
         let response: Value = response.json().await.map_err(|e| format!("invalid Kick livestream response: {e}"))?;
         let streams = response.get("data").and_then(Value::as_array).cloned()
@@ -579,10 +587,15 @@ async fn delivery_worker(state: AppState) {
             Ok(items) if items.is_empty() => tokio::time::sleep(Duration::from_millis(500)).await,
             Ok(items) => {
                 for item in items {
-                    let result = state.client.post(&item.target_url).json(&item.payload)
+                    let request = state.client.post(&item.target_url).json(&item.payload)
                         .header("X-VoxyKick-Event", "live.started")
-                        .header("X-VoxyKick-Event-Id", &item.message_id)
-                        .send().await;
+                        .header("X-VoxyKick-Event-Id", &item.message_id);
+                    let request = if let Some(token) = state.target_token.as_deref() {
+                        request.bearer_auth(token)
+                    } else {
+                        request
+                    };
+                    let result = request.send().await;
                     match result {
                         Ok(response) if response.status().is_success() => {
                             if let Err(err) = sqlx::query("UPDATE deliveries SET delivered_at=NOW(), last_error=NULL WHERE id=$1")
