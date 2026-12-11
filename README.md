@@ -33,10 +33,11 @@ The webhook is the low-latency path. The official Kick API is also polled every 
 | `KICK_BROADCASTER_IDS` | Yes | — | Comma-separated numeric Kick broadcaster IDs to subscribe to and reconcile |
 | `PUBLIC_URL` | Yes | — | Public HTTPS base URL hosting the webhook receiver |
 | `TARGET_WEBHOOK_URL` | Yes | — | HTTPS endpoint receiving normalized live-start events |
+| `TARGET_WEBHOOK_TOKEN` | No | empty | Optional Bearer token sent to the destination |
 | `PORT` | No | `8080` | HTTP listen port |
 | `RUST_LOG` | No | `info,sqlx=warn` | Log filter |
 
-Configure the Kick application's webhook URL as:
+Enable webhooks in the Kick Developer application and configure its webhook URL as:
 
 `https://YOUR_PUBLIC_HOST/webhooks/kick` (the `PUBLIC_URL` value plus `/webhooks/kick`).
 
