@@ -809,16 +809,16 @@ struct Delivery {
 
 async fn claim_deliveries(pool: &PgPool) -> Result<Vec<Delivery>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (i64, String, String, Value, i32)>(
-        "WITH selected AS (SELECT id FROM deliveries WHERE delivered_at IS NULL AND next_attempt_at <= NOW() ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 10) UPDATE deliveries d SET attempts=d.attempts+1 FROM selected s WHERE d.id=s.id RETURNING d.id,d.message_id,d.target_url,d.payload,d.attempts"
+        "WITH selected AS (SELECT id FROM deliveries WHERE delivered_at IS NULL AND next_attempt_at <= NOW() ORDER BY next_attempt_at, created_at FOR UPDATE SKIP LOCKED LIMIT 10) UPDATE deliveries d SET attempts=d.attempts+1 FROM selected s WHERE d.id=s.id RETURNING d.id,d.message_id,d.target_url,d.payload,d.attempts"
     ).fetch_all(pool).await?;
     Ok(rows.into_iter().map(|(id,message_id,target_url,payload,attempts)| Delivery { id,message_id,target_url,payload,attempts }).collect())
 }
 
 async fn retry_delivery(pool: &PgPool, id: i64, attempts: i32, reason: String) {
-    let exponent = attempts.clamp(1, 10) as u32;
+    let exponent = attempts.clamp(1, 12) as u32;
     let delay = 2_i64.pow(exponent).min(3600);
     if let Err(err) = sqlx::query(
-        "UPDATE deliveries SET last_error=$2, next_attempt_at=NOW() + ($3 * INTERVAL '1 second') WHERE id=$1"
+        "UPDATE deliveries SET last_error=$2, next_attempt_at=NOW() + (INTERVAL '1 second' * ($3::DOUBLE PRECISION * (0.8 + random() * 0.4))) WHERE id=$1"
     ).bind(id).bind(reason).bind(delay).execute(pool).await {
         error!(delivery_id=id, error=%err, "Could not schedule delivery retry");
     }
