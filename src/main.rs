@@ -532,6 +532,7 @@ async fn enqueue_polled_event(
         state.delivery_notify.notify_one();
     }
     Ok(())
+}
 
 #[derive(Clone)]
 struct CachedToken {
