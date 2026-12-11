@@ -1,0 +1,28 @@
+# Changelog
+
+## 1.0.0-rc.1
+
+First release candidate of VoxyKick.
+
+### Added
+- Official Kick webhook receiver for livestream status updates, forwarding live-start events only.
+- Kick App Access Token acquisition and automatic refresh.
+- Dynamic Kick RSA public-key retrieval and signature verification.
+- Official API polling fallback every 30 seconds, batched by up to 100 broadcaster IDs per request.
+- Automatic subscription reconciliation for configured broadcasters.
+- PostgreSQL 19 persistence, inbox idempotency, canonical event IDs and durable delivery outbox.
+- Concurrent outbound webhook delivery with jittered exponential retries.
+- 30-day webhook inbox retention while preserving pending deliveries.
+- Pelican Egg, Docker image, health endpoint and container smoke tests.
+
+### Reliability and validation
+- Regression coverage for RSA signature verification and payload tampering.
+- PostgreSQL integration coverage for batched state persistence.
+- End-to-end test for signed webhook ingestion, durable outbox creation, actual outbound HTTP delivery, duplicate webhook handling and webhook/API deduplication.
+- CI checks for formatting, compilation, tests, Clippy and PostgreSQL 19.
+- Docker build and container smoke test passing.
+
+### Known validation gap
+- A real Kick live-start event has not yet been observed end-to-end. Actual delivery latency and live production behavior must still be measured before treating this candidate as production-ready.
+- Delivery is at-least-once. Destinations must deduplicate using `X-VoxyKick-Event-Id`.
+- The official API polling path is recovery only and may take up to one polling interval plus API processing time.
