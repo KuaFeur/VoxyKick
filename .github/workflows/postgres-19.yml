@@ -1,0 +1,37 @@
+name: PostgreSQL compatibility
+
+on:
+  push:
+    branches: [main, V1.0.0]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-19:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_USER: voxykick
+          POSTGRES_PASSWORD: voxykick_ci_password
+          POSTGRES_DB: voxykick_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U voxykick -d voxykick_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Assert PostgreSQL 19
+        run: |
+          docker run --rm --network host postgres:19 \
+            psql -h 127.0.0.1 -U voxykick -d voxykick_ci -Atc "SHOW server_version_num" \
+            | awk '{ if ($1 < 190000 || $1 >= 200000) exit 1; print "PostgreSQL " substr($1,1,2) " verified" }'
+        env:
+          PGPASSWORD: voxykick_ci_password
