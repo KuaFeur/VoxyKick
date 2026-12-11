@@ -107,6 +107,16 @@
       "user_editable": true,
       "rules": "required|string|url|max:1024",
       "field_type": "text"
+    },
+    {
+      "name": "Destination Webhook Token",
+      "description": "Optional Bearer token sent to TARGET_WEBHOOK_URL.",
+      "env_variable": "TARGET_WEBHOOK_TOKEN",
+      "default_value": "",
+      "user_viewable": false,
+      "user_editable": true,
+      "rules": "nullable|string|max:512",
+      "field_type": "password"
     }
   ]
 }
