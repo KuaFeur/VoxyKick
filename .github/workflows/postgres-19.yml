@@ -39,7 +39,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
-        run: cargo fmt --all && cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
       - name: Compile
         run: cargo check --all-targets
       - name: Test
