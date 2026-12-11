@@ -19,7 +19,7 @@ use sha2::Sha256;
 use signature::Verifier;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::{env, net::SocketAddr, sync::Arc, time::{Duration, Instant}};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tracing::{error, info, warn};
 
 const KICK_PUBLIC_KEY_URL: &str = "https://api.kick.com/public/v1/public-key";
@@ -42,6 +42,13 @@ impl Config {
         Ok(Self {
             port: env::var("PORT").unwrap_or_else(|_| "8080".into()).parse().map_err(|e| format!("invalid PORT: {e}"))?,
             target_url: env::var("TARGET_WEBHOOK_URL").map_err(|_| "TARGET_WEBHOOK_URL is required".to_string())?,
+            kick_client_id: env::var("KICK_CLIENT_ID").map_err(|_| "KICK_CLIENT_ID is required".to_string())?,
+            kick_client_secret: env::var("KICK_CLIENT_SECRET").map_err(|_| "KICK_CLIENT_SECRET is required".to_string())?,
+            broadcaster_ids: env::var("KICK_BROADCASTER_IDS").unwrap_or_default().split(',').filter_map(|v| {
+                let value = v.trim();
+                if value.is_empty() { None } else { value.parse::<i64>().ok() }
+            }).collect(),
+            public_url: env::var("PUBLIC_URL").map_err(|_| "PUBLIC_URL is required".to_string())?,
             pg_password: env::var("POSTGRES_PASSWORD").map_err(|_| "POSTGRES_PASSWORD is required".to_string())?,
             pg_user: env::var("POSTGRES_USER").unwrap_or_else(|_| "voxykick".into()),
             pg_database: env::var("POSTGRES_DB").unwrap_or_else(|_| "voxykick".into()),
@@ -56,6 +63,11 @@ struct AppState {
     pool: PgPool,
     client: reqwest::Client,
     target_url: String,
+    kick_client_id: String,
+    kick_client_secret: String,
+    broadcaster_ids: Vec<i64>,
+    public_url: String,
+    token_cache: Arc<Mutex<Option<CachedToken>>>,
     public_key: Arc<RwLock<Option<(RsaPublicKey, Instant)>>>,
 }
 
@@ -103,10 +115,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .user_agent(concat!("VoxyKick/", env!("CARGO_PKG_VERSION")))
             .build()?,
         target_url: config.target_url,
+        kick_client_id: config.kick_client_id,
+        kick_client_secret: config.kick_client_secret,
+        broadcaster_ids: config.broadcaster_ids,
+        public_url: config.public_url,
+        token_cache: Arc::new(Mutex::new(None)),
         public_key: Arc::new(RwLock::new(None)),
     };
 
     tokio::spawn(delivery_worker(state.clone()));
+    if !state.broadcaster_ids.is_empty() {
+        tokio::spawn(subscription_worker(state.clone()));
+    } else {
+        warn!("KICK_BROADCASTER_IDS is empty; no Kick event subscriptions will be created");
+    }
     let app = Router::new()
         .route("/health", get(health))
         .route("/webhooks/kick", post(kick_webhook))
@@ -285,6 +307,103 @@ async fn refresh_public_key(state: &AppState) -> Result<RsaPublicKey, String> {
     let key = RsaPublicKey::from_public_key_pem(&pem).map_err(|e| format!("could not parse Kick public key: {e}"))?;
     *state.public_key.write().await = Some((key.clone(), Instant::now()));
     Ok(key)
+}
+
+#[derive(Clone)]
+struct CachedToken {
+    access_token: String,
+    expires_at: Instant,
+}
+
+#[derive(Deserialize)]
+struct AppTokenResponse {
+    access_token: String,
+    expires_in: u64,
+}
+
+async fn app_access_token(state: &AppState) -> Result<String, String> {
+    {
+        let cached = state.token_cache.lock().await;
+        if let Some(token) = cached.as_ref() {
+            if token.expires_at > Instant::now() + Duration::from_secs(30) {
+                return Ok(token.access_token.clone());
+            }
+        }
+    }
+
+    let response = state.client
+        .post("https://id.kick.com/oauth/token")
+        .form(&[
+            ("grant_type", "client_credentials"),
+            ("client_id", state.kick_client_id.as_str()),
+            ("client_secret", state.kick_client_secret.as_str()),
+        ])
+        .send().await.map_err(|e| format!("Kick OAuth request failed: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("Kick OAuth returned {}", response.status()));
+    }
+    let token: AppTokenResponse = response.json().await.map_err(|e| format!("invalid Kick OAuth response: {e}"))?;
+    let expires_in = token.expires_in.saturating_sub(30).max(1);
+    *state.token_cache.lock().await = Some(CachedToken {
+        access_token: token.access_token.clone(),
+        expires_at: Instant::now() + Duration::from_secs(expires_in),
+    });
+    Ok(token.access_token)
+}
+
+async fn subscription_worker(state: AppState) {
+    loop {
+        if let Err(err) = sync_subscriptions(&state).await {
+            warn!(error = %err, "Kick subscription synchronization failed");
+        }
+        tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+    }
+}
+
+async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
+    let token = app_access_token(state).await?;
+    info!(callback = %format!("{}/webhooks/kick", state.public_url.trim_end_matches('/')), "Synchronizing Kick live-start subscriptions");
+
+    for broadcaster_id in &state.broadcaster_ids {
+        let known: Option<String> = sqlx::query_scalar(
+            "SELECT subscription_id FROM kick_subscriptions WHERE broadcaster_user_id=$1"
+        ).bind(broadcaster_id).fetch_optional(&state.pool).await.map_err(|e| e.to_string())?;
+        if known.is_some() {
+            continue;
+        }
+
+        let response = state.client
+            .post("https://api.kick.com/public/v1/events/subscriptions")
+            .bearer_auth(&token)
+            .json(&json!({
+                "broadcaster_user_id": broadcaster_id,
+                "method": "webhook",
+                "events": [{"name": "livestream.status.updated", "version": 1}]
+            }))
+            .send().await.map_err(|e| format!("subscription request for {broadcaster_id} failed: {e}"))?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            warn!(broadcaster_id, %status, %body, "Kick refused live-start subscription");
+            continue;
+        }
+
+        let result: Value = response.json().await.unwrap_or(Value::Null);
+        let subscription_id = result.pointer("/data/0/subscription_id")
+            .or_else(|| result.pointer("/data/0/id"))
+            .or_else(|| result.get("subscription_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        sqlx::query(
+            "INSERT INTO kick_subscriptions (broadcaster_user_id, subscription_id) VALUES ($1,$2) ON CONFLICT (broadcaster_user_id) DO NOTHING"
+        ).bind(broadcaster_id).bind(subscription_id.as_deref())
+            .execute(&state.pool).await.map_err(|e| e.to_string())?;
+
+        info!(broadcaster_id, subscription_id = ?subscription_id, "Kick live-start subscription registered");
+    }
+    Ok(())
 }
 
 async fn delivery_worker(state: AppState) {
