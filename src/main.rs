@@ -767,29 +767,40 @@ async fn retention_worker(pool: PgPool) {
 }
 
 async fn delivery_worker(state: AppState) {
+    let mut tasks = tokio::task::JoinSet::new();
     loop {
-        match claim_deliveries(&state.pool).await {
-            Ok(items) if items.is_empty() => {
-                tokio::select! {
-                    _ = state.delivery_notify.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+        // Keep all delivery slots occupied without waiting for a whole batch to finish.
+        // This prevents a slow destination from holding later live-start events behind it.
+        while tasks.len() < 10 {
+            let available = (10 - tasks.len()) as i64;
+            match claim_deliveries(&state.pool, available).await {
+                Ok(items) if items.is_empty() => break,
+                Ok(items) => {
+                    for item in items {
+                        let worker_state = state.clone();
+                        tasks.spawn(async move { deliver_one(&worker_state, item).await });
+                    }
                 }
-            },
-            Ok(items) => {
-                let mut tasks = tokio::task::JoinSet::new();
-                for item in items {
-                    let worker_state = state.clone();
-                    tasks.spawn(async move { deliver_one(&worker_state, item).await });
+                Err(err) => {
+                    error!(error = %err, "Delivery queue query failed");
+                    break;
                 }
-                while let Some(result) = tasks.join_next().await {
-                    if let Err(err) = result {
+            }
+        }
+
+        if tasks.is_empty() {
+            tokio::select! {
+                _ = state.delivery_notify.notified() => {},
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+            }
+        } else {
+            tokio::select! {
+                result = tasks.join_next() => {
+                    if let Some(Err(err)) = result {
                         error!(error = %err, "Delivery task failed unexpectedly");
                     }
                 }
-            }
-            Err(err) => {
-                error!(error = %err, "Delivery queue query failed");
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                _ = state.delivery_notify.notified() => {},
             }
         }
     }
@@ -824,10 +835,10 @@ struct Delivery {
     attempts: i32,
 }
 
-async fn claim_deliveries(pool: &PgPool) -> Result<Vec<Delivery>, sqlx::Error> {
+async fn claim_deliveries(pool: &PgPool, limit: i64) -> Result<Vec<Delivery>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (i64, String, String, Value, i32)>(
-        "WITH selected AS (SELECT id FROM deliveries WHERE delivered_at IS NULL AND next_attempt_at <= NOW() ORDER BY next_attempt_at, created_at LIMIT 10 FOR UPDATE SKIP LOCKED) UPDATE deliveries d SET attempts=d.attempts+1 FROM selected s WHERE d.id=s.id RETURNING d.id,d.message_id,d.target_url,d.payload,d.attempts"
-    ).fetch_all(pool).await?;
+        "WITH selected AS (SELECT id FROM deliveries WHERE delivered_at IS NULL AND next_attempt_at <= NOW() ORDER BY next_attempt_at, created_at LIMIT $1 FOR UPDATE SKIP LOCKED) UPDATE deliveries d SET attempts=d.attempts+1 FROM selected s WHERE d.id=s.id RETURNING d.id,d.message_id,d.target_url,d.payload,d.attempts"
+    ).bind(limit).fetch_all(pool).await?;
     Ok(rows.into_iter().map(|(id,message_id,target_url,payload,attempts)| Delivery { id,message_id,target_url,payload,attempts }).collect())
 }
 
@@ -1013,7 +1024,7 @@ mod tests {
         ).bind(&event_id).fetch_one(&pool).await.unwrap();
         assert_eq!(delivery_count, 1);
 
-        let mut claimed = claim_deliveries(&pool).await.unwrap();
+        let mut claimed = claim_deliveries(&pool, 10).await.unwrap();
         assert_eq!(claimed.len(), 1);
         let delivery = claimed.remove(0);
         assert_eq!(delivery.message_id, event_id);
@@ -1034,7 +1045,7 @@ mod tests {
         ).bind(&retry_id).bind(&retry_url).bind(&retry_payload)
             .execute(&pool).await.unwrap();
 
-        let mut retry_queue = claim_deliveries(&pool).await.unwrap();
+        let mut retry_queue = claim_deliveries(&pool, 10).await.unwrap();
         assert_eq!(retry_queue.len(), 1);
         let retry_delivery = retry_queue.remove(0);
         assert_eq!(retry_delivery.message_id, retry_id);
