@@ -62,7 +62,7 @@ A successful live-start event is delivered as JSON:
 }
 ```
 
-Delivery requests include `X-VoxyKick-Event` and `X-VoxyKick-Event-Id` headers.
+Delivery is at-least-once: a destination timeout after a successful remote write can cause a retry. Consumers should deduplicate using `X-VoxyKick-Event-Id`. Requests also include `X-VoxyKick-Event`.
 
 ## Development
 
