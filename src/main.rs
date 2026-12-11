@@ -957,10 +957,22 @@ mod tests {
         headers.insert("Kick-Event-Signature", HeaderValue::from_str(&encoded_signature).unwrap());
         headers.insert("Kick-Event-Subscription-Id", HeaderValue::from_static("test-subscription"));
 
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_address = target_listener.local_addr().unwrap();
+        let target_server = tokio::spawn(async move {
+            axum::serve(
+                target_listener,
+                Router::new().route(
+                    "/event",
+                    axum::routing::post(|| async { StatusCode::NO_CONTENT })
+                )
+            ).await.unwrap();
+        });
+
         let state = AppState {
             pool: pool.clone(),
             client: reqwest::Client::new(),
-            target_url: "https://example.invalid/voxykick-test".into(),
+            target_url: format!("http://{target_address}/event"),
             target_token: None,
             kick_client_id: "test-client".into(),
             kick_client_secret: "test-secret".into(),
@@ -984,6 +996,23 @@ mod tests {
             "SELECT COUNT(*) FROM deliveries WHERE message_id=$1"
         ).bind(&event_id).fetch_one(&pool).await.unwrap();
         assert_eq!(delivery_count, 1);
+
+        let (delivery_id, delivery_message_id, delivery_target_url, delivery_payload, attempts) =
+            sqlx::query_as::<_, (i64, String, String, Value, i32)>(
+                "UPDATE deliveries SET attempts=attempts+1 WHERE message_id=$1 RETURNING id,message_id,target_url,payload,attempts"
+            ).bind(&event_id).fetch_one(&pool).await.unwrap();
+        deliver_one(&state, Delivery {
+            id: delivery_id,
+            message_id: delivery_message_id,
+            target_url: delivery_target_url,
+            payload: delivery_payload,
+            attempts,
+        }).await;
+        let delivered: bool = sqlx::query_scalar(
+            "SELECT delivered_at IS NOT NULL FROM deliveries WHERE message_id=$1"
+        ).bind(&event_id).fetch_one(&pool).await.unwrap();
+        assert!(delivered);
+        target_server.abort();
 
         let duplicate = kick_webhook(
             State(state.clone()),
