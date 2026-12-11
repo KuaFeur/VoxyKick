@@ -545,11 +545,43 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
     let token = app_access_token(state).await?;
     info!(callback = %format!("{}/webhooks/kick", state.public_url.trim_end_matches('/')), "Synchronizing Kick live-start subscriptions");
 
+    let response = state.client
+        .get("https://api.kick.com/public/v1/events/subscriptions")
+        .bearer_auth(&token)
+        .send().await.map_err(|e| format!("Kick subscription listing failed: {e}"))?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        *state.token_cache.lock().await = None;
+        return Err("Kick rejected the cached App Access Token while listing subscriptions".into());
+    }
+    if !response.status().is_success() {
+        return Err(format!("Kick subscription listing returned {}", response.status()));
+    }
+    let listing: Value = response.json().await.map_err(|e| format!("invalid Kick subscription listing: {e}"))?;
+    let subscriptions = listing.get("data").and_then(Value::as_array)
+        .ok_or_else(|| "Kick subscription listing did not contain a data array".to_string())?;
+
+    let mut existing = std::collections::HashMap::<i64, String>::new();
+    for subscription in subscriptions {
+        let is_target_event = subscription.get("event").and_then(Value::as_str) == Some("livestream.status.updated")
+            && subscription.get("version").and_then(Value::as_i64) == Some(1)
+            && subscription.get("method").and_then(Value::as_str) == Some("webhook");
+        if !is_target_event {
+            continue;
+        }
+        if let (Some(broadcaster_id), Some(subscription_id)) = (
+            subscription.get("broadcaster_user_id").and_then(Value::as_i64),
+            subscription.get("id").and_then(Value::as_str),
+        ) {
+            existing.entry(broadcaster_id).or_insert_with(|| subscription_id.to_owned());
+        }
+    }
+
     for broadcaster_id in &state.broadcaster_ids {
-        let known: Option<i64> = sqlx::query_scalar(
-            "SELECT broadcaster_user_id FROM kick_subscriptions WHERE broadcaster_user_id=$1"
-        ).bind(broadcaster_id).fetch_optional(&state.pool).await.map_err(|e| e.to_string())?;
-        if known.is_some() {
+        if let Some(subscription_id) = existing.get(broadcaster_id) {
+            sqlx::query(
+                "INSERT INTO kick_subscriptions (broadcaster_user_id, subscription_id) VALUES ($1,$2) ON CONFLICT (broadcaster_user_id) DO UPDATE SET subscription_id=EXCLUDED.subscription_id, registered_at=NOW()"
+            ).bind(broadcaster_id).bind(subscription_id)
+                .execute(&state.pool).await.map_err(|e| e.to_string())?;
             continue;
         }
 
@@ -563,6 +595,10 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
             }))
             .send().await.map_err(|e| format!("subscription request for {broadcaster_id} failed: {e}"))?;
 
+        if response.status() == StatusCode::UNAUTHORIZED {
+            *state.token_cache.lock().await = None;
+            return Err("Kick rejected the cached App Access Token while creating subscriptions".into());
+        }
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -571,17 +607,17 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
         }
 
         let result: Value = response.json().await.map_err(|e| format!("invalid subscription response for {broadcaster_id}: {e}"))?;
-        if let Some(api_error) = result.pointer("/data/0/error").and_then(Value::as_str) {
+        if let Some(api_error) = result.pointer("/data/0/error").and_then(Value::as_str).filter(|value| !value.is_empty()) {
             warn!(broadcaster_id, %api_error, "Kick did not create the live-start subscription");
             continue;
         }
-        let Some(subscription_id) = result.pointer("/data/0/subscription_id").and_then(Value::as_str) else {
+        let Some(subscription_id) = result.pointer("/data/0/subscription_id").and_then(Value::as_str).filter(|value| !value.is_empty()) else {
             warn!(broadcaster_id, response = %result, "Kick response did not confirm a subscription ID");
             continue;
         };
 
         sqlx::query(
-            "INSERT INTO kick_subscriptions (broadcaster_user_id, subscription_id) VALUES ($1,$2) ON CONFLICT (broadcaster_user_id) DO NOTHING"
+            "INSERT INTO kick_subscriptions (broadcaster_user_id, subscription_id) VALUES ($1,$2) ON CONFLICT (broadcaster_user_id) DO UPDATE SET subscription_id=EXCLUDED.subscription_id, registered_at=NOW()"
         ).bind(broadcaster_id).bind(subscription_id)
             .execute(&state.pool).await.map_err(|e| e.to_string())?;
 
