@@ -129,7 +129,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = Config::from_env().map_err(std::io::Error::other)?;
     let pool = PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(20)
+        .acquire_timeout(Duration::from_secs(5))
         .connect_with(
             sqlx::postgres::PgConnectOptions::new()
                 .host(&config.pg_host)
@@ -825,7 +826,7 @@ struct Delivery {
 
 async fn claim_deliveries(pool: &PgPool) -> Result<Vec<Delivery>, sqlx::Error> {
     let rows = sqlx::query_as::<_, (i64, String, String, Value, i32)>(
-        "WITH selected AS (SELECT id FROM deliveries WHERE delivered_at IS NULL AND next_attempt_at <= NOW() ORDER BY next_attempt_at, created_at FOR UPDATE SKIP LOCKED LIMIT 10) UPDATE deliveries d SET attempts=d.attempts+1 FROM selected s WHERE d.id=s.id RETURNING d.id,d.message_id,d.target_url,d.payload,d.attempts"
+        "WITH selected AS (SELECT id FROM deliveries WHERE delivered_at IS NULL AND next_attempt_at <= NOW() ORDER BY next_attempt_at, created_at LIMIT 10 FOR UPDATE SKIP LOCKED) UPDATE deliveries d SET attempts=d.attempts+1 FROM selected s WHERE d.id=s.id RETURNING d.id,d.message_id,d.target_url,d.payload,d.attempts"
     ).fetch_all(pool).await?;
     Ok(rows.into_iter().map(|(id,message_id,target_url,payload,attempts)| Delivery { id,message_id,target_url,payload,attempts }).collect())
 }
