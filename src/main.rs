@@ -42,6 +42,17 @@ struct Config {
     pg_port: u16,
 }
 
+fn required_https_url(name: &str) -> Result<String, String> {
+    let value = env::var(name).map_err(|_| format!("{name} is required"))?;
+    let parsed = reqwest::Url::parse(&value).map_err(|error| format!("{name} is invalid: {error}"))?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none()
+        || !parsed.username().is_empty() || parsed.password().is_some()
+    {
+        return Err(format!("{name} must be an HTTPS URL without embedded credentials"));
+    }
+    Ok(value)
+}
+
 impl Config {
     fn from_env() -> Result<Self, String> {
         let mut broadcaster_ids = env::var("KICK_BROADCASTER_IDS").unwrap_or_default()
@@ -64,12 +75,12 @@ impl Config {
 
         Ok(Self {
             port: env::var("PORT").unwrap_or_else(|_| "8080".into()).parse().map_err(|e| format!("invalid PORT: {e}"))?,
-            target_url: env::var("TARGET_WEBHOOK_URL").map_err(|_| "TARGET_WEBHOOK_URL is required".to_string())?,
+            target_url: required_https_url("TARGET_WEBHOOK_URL")?,
             target_token: env::var("TARGET_WEBHOOK_TOKEN").ok().filter(|value| !value.trim().is_empty()),
             kick_client_id: env::var("KICK_CLIENT_ID").map_err(|_| "KICK_CLIENT_ID is required".to_string())?,
             kick_client_secret: env::var("KICK_CLIENT_SECRET").map_err(|_| "KICK_CLIENT_SECRET is required".to_string())?,
             broadcaster_ids,
-            public_url: env::var("PUBLIC_URL").map_err(|_| "PUBLIC_URL is required".to_string())?,
+            public_url: required_https_url("PUBLIC_URL")?,
             pg_password: env::var("POSTGRES_PASSWORD").map_err(|_| "POSTGRES_PASSWORD is required".to_string())?,
             pg_user: env::var("POSTGRES_USER").unwrap_or_else(|_| "voxykick".into()),
             pg_database: env::var("POSTGRES_DB").unwrap_or_else(|_| "voxykick".into()),
@@ -416,14 +427,21 @@ async fn poll_active_streams(state: &AppState) -> Result<(), String> {
         let response: Value = response.json().await.map_err(|e| format!("invalid Kick livestream response: {e}"))?;
         let streams = response.get("data").and_then(Value::as_array).cloned()
             .ok_or_else(|| "Kick livestream response did not contain a data array".to_string())?;
+        let previous_rows = sqlx::query_as::<_, (i64, bool, Option<String>, Option<String>)>(
+            "SELECT broadcaster_user_id, is_live, live_stream_id, started_at FROM live_state WHERE broadcaster_user_id = ANY($1)"
+        ).bind(chunk.to_vec()).fetch_all(&state.pool).await.map_err(|e| e.to_string())?;
+        let previous_states: std::collections::HashMap<i64, (bool, Option<String>, Option<String>)> =
+            previous_rows.into_iter().map(|(id, is_live, stream_id, started_at)| (id, (is_live, stream_id, started_at))).collect();
+        let mut state_ids = Vec::with_capacity(chunk.len());
+        let mut state_live = Vec::with_capacity(chunk.len());
+        let mut state_stream_ids = Vec::with_capacity(chunk.len());
+        let mut state_started_at = Vec::with_capacity(chunk.len());
 
         for broadcaster_id in chunk {
             let stream = streams.iter().find(|stream| {
                 stream.pointer("/broadcaster_user/id").and_then(Value::as_i64) == Some(*broadcaster_id)
             });
-            let previous: Option<(bool, Option<String>, Option<String>)> = sqlx::query_as(
-                "SELECT is_live, live_stream_id, started_at FROM live_state WHERE broadcaster_user_id=$1"
-            ).bind(broadcaster_id).fetch_optional(&state.pool).await.map_err(|e| e.to_string())?;
+            let previous = previous_states.get(broadcaster_id);
 
             if let Some(stream) = stream {
                 let stream_id = stream.get("id").and_then(Value::as_str)
@@ -431,12 +449,11 @@ async fn poll_active_streams(state: &AppState) -> Result<(), String> {
                 let started_at = stream.get("started_at").and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
                     .ok_or_else(|| format!("Kick livestream response omitted started_at for broadcaster {broadcaster_id}"))?;
-                let was_live = previous.as_ref().map(|(is_live, _, _)| *is_live).unwrap_or(false);
-                let changed_stream = previous.as_ref()
-                    .is_some_and(|(_, previous_id, previous_started_at)| {
-                        previous_id.as_deref().is_some_and(|previous_id| previous_id != stream_id)
-                            || previous_started_at.as_deref().is_some_and(|previous_started_at| previous_started_at != started_at)
-                    });
+                let was_live = previous.map(|(is_live, _, _)| *is_live).unwrap_or(false);
+                let changed_stream = previous.is_some_and(|(_, previous_id, previous_started_at)| {
+                    previous_id.as_deref().is_some_and(|previous_id| previous_id != stream_id)
+                        || previous_started_at.as_deref().is_some_and(|previous_started_at| previous_started_at != started_at)
+                });
 
                 if !was_live || changed_stream {
                     let username = stream.pointer("/broadcaster_user/username").and_then(Value::as_str).unwrap_or_default();
@@ -459,16 +476,22 @@ async fn poll_active_streams(state: &AppState) -> Result<(), String> {
                     enqueue_polled_event(state, &event_id, *broadcaster_id, stream_id, started_at, &normalized).await?;
                 }
 
-                sqlx::query(
-                    "INSERT INTO live_state (broadcaster_user_id, is_live, live_stream_id, started_at) VALUES ($1,TRUE,$2,$3) ON CONFLICT (broadcaster_user_id) DO UPDATE SET is_live=TRUE, live_stream_id=EXCLUDED.live_stream_id, started_at=EXCLUDED.started_at, updated_at=NOW()"
-                ).bind(broadcaster_id).bind(stream_id).bind(started_at)
-                    .execute(&state.pool).await.map_err(|e| e.to_string())?;
+                state_ids.push(*broadcaster_id);
+                state_live.push(true);
+                state_stream_ids.push(Some(stream_id.to_owned()));
+                state_started_at.push(Some(started_at.to_owned()));
             } else {
-                sqlx::query(
-                    "INSERT INTO live_state (broadcaster_user_id, is_live) VALUES ($1,FALSE) ON CONFLICT (broadcaster_user_id) DO UPDATE SET is_live=FALSE, live_stream_id=NULL, started_at=NULL, updated_at=NOW()"
-                ).bind(broadcaster_id).execute(&state.pool).await.map_err(|e| e.to_string())?;
+                state_ids.push(*broadcaster_id);
+                state_live.push(false);
+                state_stream_ids.push(None);
+                state_started_at.push(None);
             }
         }
+
+        sqlx::query(
+            "INSERT INTO live_state (broadcaster_user_id, is_live, live_stream_id, started_at) SELECT * FROM UNNEST($1::BIGINT[], $2::BOOLEAN[], $3::TEXT[], $4::TEXT[]) ON CONFLICT (broadcaster_user_id) DO UPDATE SET is_live=EXCLUDED.is_live, live_stream_id=EXCLUDED.live_stream_id, started_at=EXCLUDED.started_at, updated_at=NOW()"
+        ).bind(&state_ids).bind(&state_live).bind(&state_stream_ids).bind(&state_started_at)
+            .execute(&state.pool).await.map_err(|e| e.to_string())?;
     }
     Ok(())
 }
