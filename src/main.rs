@@ -269,6 +269,17 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
         return StatusCode::OK.into_response();
     }
 
+    // A real signed delivery is stronger evidence than the subscription listing,
+    // which can temporarily omit subscriptions that Kick accepted.
+    if let Some(subscription_id) = subscription_id.as_deref() {
+        if let Err(err) = sqlx::query(
+            "UPDATE kick_subscriptions SET last_seen_at=NOW() WHERE subscription_id=$1"
+        ).bind(subscription_id).execute(&mut *tx).await {
+            error!(%message_id, error = %err, "Could not record observed Kick subscription");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
+
     if event_type == "livestream.status.updated" {
         match serde_json::from_value::<LiveStatus>(payload.clone()) {
             Ok(live) if live.is_live && state.broadcaster_ids.contains(&live.broadcaster.user_id) => {
@@ -670,8 +681,8 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
     // Kick's subscription listing can lag immediately after a successful create.
     // Remember recently confirmed creates locally to avoid duplicate POSTs during
     // that consistency window; stale records are still repaired by reconciliation.
-    let recently_registered: std::collections::HashSet<i64> = sqlx::query_scalar::<_, i64>(
-        "SELECT broadcaster_user_id FROM kick_subscriptions WHERE last_seen_at IS NULL AND registered_at > NOW() - INTERVAL '24 hours'"
+    let locally_registered_unobserved: std::collections::HashSet<i64> = sqlx::query_scalar::<_, i64>(
+        "SELECT broadcaster_user_id FROM kick_subscriptions WHERE last_seen_at IS NULL"
     ).fetch_all(&state.pool).await.map_err(|e| e.to_string())?.into_iter().collect();
 
     for subscription in subscriptions {
@@ -698,8 +709,8 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
                 .execute(&state.pool).await.map_err(|e| e.to_string())?;
             continue;
         }
-        if recently_registered.contains(broadcaster_id) {
-            info!(broadcaster_id, "Kick subscription was recently confirmed; waiting for listing consistency");
+        if locally_registered_unobserved.contains(broadcaster_id) {
+            info!(broadcaster_id, "Kick accepted this subscription, but its listing is not yet observable; avoiding duplicate creation");
             continue;
         }
 
