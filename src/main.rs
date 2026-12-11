@@ -808,6 +808,49 @@ mod tests {
         assert!(verify_signature_with_key(&public, message_id, timestamp, br#"{"is_live":false}"#, &encoded).is_err());
     }
 
+    #[tokio::test]
+    async fn batched_live_state_upsert_round_trips_postgres_arrays() {
+        let (Ok(host), Ok(password), Ok(user), Ok(database)) = (
+            env::var("POSTGRES_HOST"),
+            env::var("POSTGRES_PASSWORD"),
+            env::var("POSTGRES_USER"),
+            env::var("POSTGRES_DB"),
+        ) else {
+            return;
+        };
+        let port = env::var("POSTGRES_PORT").unwrap_or_else(|_| "5432".into()).parse().unwrap();
+        let pool = PgPoolOptions::new().max_connections(2)
+            .connect_with(
+                sqlx::postgres::PgConnectOptions::new()
+                    .host(&host).port(port).username(&user).password(&password).database(&database)
+            ).await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+        let ids = vec![9876543210123_i64, 9876543210124_i64];
+        let live = vec![true, false];
+        let stream_ids = vec![Some("test-stream-id".to_owned()), None];
+        let started_at = vec![Some("2026-12-11T12:00:00Z".to_owned()), None];
+        sqlx::query(
+            "INSERT INTO live_state (broadcaster_user_id, is_live, live_stream_id, started_at) SELECT * FROM UNNEST($1::BIGINT[], $2::BOOLEAN[], $3::TEXT[], $4::TEXT[]) ON CONFLICT (broadcaster_user_id) DO UPDATE SET is_live=EXCLUDED.is_live, live_stream_id=EXCLUDED.live_stream_id, started_at=EXCLUDED.started_at, updated_at=NOW()"
+        ).bind(&ids).bind(&live).bind(&stream_ids).bind(&started_at)
+            .execute(&pool).await.unwrap();
+
+        let rows = sqlx::query_as::<_, (i64, bool, Option<String>, Option<String>)>(
+            "SELECT broadcaster_user_id, is_live, live_stream_id, started_at FROM live_state WHERE broadcaster_user_id = ANY($1)"
+        ).bind(&ids).fetch_all(&pool).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|(id, is_live, stream_id, start)| {
+            *id == ids[0] && *is_live && stream_id.as_deref() == Some("test-stream-id")
+                && start.as_deref() == Some("2026-12-11T12:00:00Z")
+        }));
+        assert!(rows.iter().any(|(id, is_live, stream_id, start)| {
+            *id == ids[1] && !*is_live && stream_id.is_none() && start.is_none()
+        }));
+        sqlx::query("DELETE FROM live_state WHERE broadcaster_user_id = ANY($1)")
+            .bind(&ids).execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+
     #[test]
     fn timestamp_rejects_invalid_values() {
         assert!(!timestamp_is_fresh("not-a-timestamp"));
