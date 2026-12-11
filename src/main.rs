@@ -1,6 +1,6 @@
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -156,6 +156,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .route("/health", get(health))
         .route("/webhooks/kick", post(kick_webhook))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
@@ -268,7 +269,7 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
                     "received_at": Utc::now()
                 });
                 if let Err(err) = sqlx::query(
-                    "INSERT INTO live_state (broadcaster_user_id, is_live, started_at) VALUES ($1, TRUE, $2) ON CONFLICT (broadcaster_user_id) DO UPDATE SET is_live=TRUE, started_at=EXCLUDED.started_at, updated_at=NOW()"
+                    "INSERT INTO live_state (broadcaster_user_id, is_live, started_at) VALUES ($1, TRUE, $2) ON CONFLICT (broadcaster_user_id) DO UPDATE SET is_live=TRUE, started_at=COALESCE(EXCLUDED.started_at, live_state.started_at), updated_at=NOW()"
                 )
                 .bind(live.broadcaster.user_id)
                 .bind(live.started_at.as_deref())
@@ -420,17 +421,22 @@ async fn poll_active_streams(state: &AppState) -> Result<(), String> {
             let stream = streams.iter().find(|stream| {
                 stream.pointer("/broadcaster_user/id").and_then(Value::as_i64) == Some(*broadcaster_id)
             });
-            let previous: Option<(bool, Option<String>)> = sqlx::query_as(
-                "SELECT is_live, live_stream_id FROM live_state WHERE broadcaster_user_id=$1"
+            let previous: Option<(bool, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT is_live, live_stream_id, started_at FROM live_state WHERE broadcaster_user_id=$1"
             ).bind(broadcaster_id).fetch_optional(&state.pool).await.map_err(|e| e.to_string())?;
 
             if let Some(stream) = stream {
-                let stream_id = stream.get("id").and_then(Value::as_str).unwrap_or_default();
-                let started_at = stream.get("started_at").and_then(Value::as_str).unwrap_or_default();
+                let stream_id = stream.get("id").and_then(Value::as_str)
+                    .ok_or_else(|| format!("Kick livestream response omitted stream id for broadcaster {broadcaster_id}"))?;
+                let started_at = stream.get("started_at").and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| format!("Kick livestream response omitted started_at for broadcaster {broadcaster_id}"))?;
                 let was_live = previous.as_ref().map(|(is_live, _)| *is_live).unwrap_or(false);
                 let changed_stream = previous.as_ref()
-                    .and_then(|(_, previous_id)| previous_id.as_deref())
-                    .is_some_and(|previous_id| previous_id != stream_id);
+                    .is_some_and(|(_, previous_id, previous_started_at)| {
+                        previous_id.as_deref().is_some_and(|previous_id| previous_id != stream_id)
+                            || previous_started_at.as_deref().is_some_and(|previous_started_at| previous_started_at != started_at)
+                    });
 
                 if !was_live || changed_stream {
                     let username = stream.pointer("/broadcaster_user/username").and_then(Value::as_str).unwrap_or_default();
@@ -629,27 +635,16 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
 async fn delivery_worker(state: AppState) {
     loop {
         match claim_deliveries(&state.pool).await {
-            Ok(items) if items.is_empty() => tokio::time::sleep(Duration::from_millis(500)).await,
+            Ok(items) if items.is_empty() => tokio::time::sleep(Duration::from_millis(250)).await,
             Ok(items) => {
+                let mut tasks = tokio::task::JoinSet::new();
                 for item in items {
-                    let request = state.client.post(&item.target_url).json(&item.payload)
-                        .header("X-VoxyKick-Event", "live.started")
-                        .header("X-VoxyKick-Event-Id", &item.message_id);
-                    let request = if let Some(token) = state.target_token.as_deref() {
-                        request.bearer_auth(token)
-                    } else {
-                        request
-                    };
-                    let result = request.send().await;
-                    match result {
-                        Ok(response) if response.status().is_success() => {
-                            if let Err(err) = sqlx::query("UPDATE deliveries SET delivered_at=NOW(), last_error=NULL WHERE id=$1")
-                                .bind(item.id).execute(&state.pool).await {
-                                error!(delivery_id=item.id, error=%err, "Could not mark delivery complete");
-                            }
-                        }
-                        Ok(response) => retry_delivery(&state.pool, item.id, item.attempts, format!("destination returned {}", response.status())).await,
-                        Err(err) => retry_delivery(&state.pool, item.id, item.attempts, err.to_string()).await,
+                    let worker_state = state.clone();
+                    tasks.spawn(async move { deliver_one(&worker_state, item).await });
+                }
+                while let Some(result) = tasks.join_next().await {
+                    if let Err(err) = result {
+                        error!(error = %err, "Delivery task failed unexpectedly");
                     }
                 }
             }
@@ -658,6 +653,27 @@ async fn delivery_worker(state: AppState) {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         }
+    }
+}
+
+async fn deliver_one(state: &AppState, item: Delivery) {
+    let request = state.client.post(&item.target_url).json(&item.payload)
+        .header("X-VoxyKick-Event", "live.started")
+        .header("X-VoxyKick-Event-Id", &item.message_id);
+    let request = if let Some(token) = state.target_token.as_deref() {
+        request.bearer_auth(token)
+    } else {
+        request
+    };
+    match request.send().await {
+        Ok(response) if response.status().is_success() => {
+            if let Err(err) = sqlx::query("UPDATE deliveries SET delivered_at=NOW(), last_error=NULL WHERE id=$1")
+                .bind(item.id).execute(&state.pool).await {
+                error!(delivery_id=item.id, error=%err, "Could not mark delivery complete");
+            }
+        }
+        Ok(response) => retry_delivery(&state.pool, item.id, item.attempts, format!("destination returned {}", response.status())).await,
+        Err(err) => retry_delivery(&state.pool, item.id, item.attempts, err.to_string()).await,
     }
 }
 
