@@ -10,6 +10,7 @@ First release candidate of VoxyKick.
 - Dynamic Kick RSA public-key retrieval and signature verification.
 - Official API polling fallback every 30 seconds, batched by up to 100 broadcaster IDs per request.
 - Automatic subscription reconciliation for configured broadcasters.
+- Cold-start polling baselines streams that were already live to avoid false start notifications.
 - PostgreSQL 19 persistence, inbox idempotency, canonical event IDs and durable delivery outbox.
 - Concurrent outbound webhook delivery with jittered exponential retries.
 - 30-day webhook inbox retention while preserving pending deliveries.
