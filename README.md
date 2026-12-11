@@ -15,10 +15,11 @@ VoxyKick detects **only the start of a Kick livestream** and forwards a normaliz
 - Signature verification uses the exact message ID, timestamp and raw request body.
 - Stale webhook timestamps are rejected and message IDs are persisted for idempotency.
 - Live-start notifications are written to a PostgreSQL outbox before acknowledgement.
+- Webhook inbox history is pruned after 30 days; undelivered outbox records are retained until delivery succeeds.
 - Outbound delivery retries use exponential backoff and survive process restarts; up to 10 queued notifications are delivered concurrently.
 - Health endpoint: `GET /health`.
 
-The webhook is the low-latency path. The official Kick API is also polled every 30 seconds as a recovery path for missed webhook events (up to 100 broadcaster IDs per request). Webhook and polling detections share a canonical broadcaster/start-time event key to suppress duplicates. No end-to-end latency guarantee is made before real Kick events have been measured.
+The webhook is the low-latency path. The official Kick API is also polled every 30 seconds as a recovery path for missed webhook events (up to 100 broadcaster IDs per request). Webhook and polling detections share a canonical broadcaster/start-time event key to suppress duplicates. Public-key refreshes are serialized and forced refreshes are rate-limited to avoid outbound amplification on invalid signatures. No end-to-end latency guarantee is made before real Kick events have been measured.
 
 ## Configuration
 
