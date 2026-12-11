@@ -120,4 +120,15 @@ jobs:
           SHARED_BUFFERS=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
             psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SHOW shared_buffers" | tr -d '[:space:]')
           test "$SHARED_BUFFERS" = "64MB"
-          echo "VoxyKick container, health endpoint, webhook challenge, migrations, retention index, subscription schema, tuned PostgreSQL 19 settings and smoke test passed."
+          PG_PID=$(docker exec voxykick-smoke head -n 1 /home/container/data/postgres/postmaster.pid)
+          docker exec voxykick-smoke kill -TERM "$PG_PID"
+          STOPPED=0
+          for attempt in $(seq 1 15); do
+            if [ "$(docker inspect -f '{{.State.Running}}' voxykick-smoke 2>/dev/null || true)" != "true" ]; then
+              STOPPED=1
+              break
+            fi
+            sleep 1
+          done
+          test "$STOPPED" = "1"
+          echo "VoxyKick container, health endpoint, webhook challenge, migrations, retention index, subscription schema, tuned PostgreSQL 19 settings and process-supervision smoke test passed."
