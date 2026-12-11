@@ -14,6 +14,7 @@ First release candidate of VoxyKick.
 - PostgreSQL 19 persistence, inbox idempotency, canonical event IDs and durable delivery outbox.
 - Concurrent outbound webhook delivery with jittered exponential retries.
 - 30-day webhook inbox retention while preserving pending deliveries.
+- Low-memory PostgreSQL 19 profile, bounded DB acquisition and dependency-layer Docker build caching.
 - Pelican Egg, Docker image, health endpoint and container smoke tests.
 
 ### Reliability and validation
