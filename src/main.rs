@@ -152,8 +152,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn health() -> impl IntoResponse {
-    (StatusCode::OK, Json(json!({"status":"ok","service":"VoxyKick"})))
+async fn health(State(state): State<AppState>) -> impl IntoResponse {
+    match sqlx::query("SELECT 1").execute(&state.pool).await {
+        Ok(_) => (StatusCode::OK, Json(json!({"status":"ok","service":"VoxyKick","database":"ok"}))),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"status":"degraded","service":"VoxyKick","database":"unavailable"}))),
+    }
 }
 
 async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
