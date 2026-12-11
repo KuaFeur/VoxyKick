@@ -271,6 +271,10 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
     if event_type == "livestream.status.updated" {
         match serde_json::from_value::<LiveStatus>(payload.clone()) {
             Ok(live) if live.is_live && state.broadcaster_ids.contains(&live.broadcaster.user_id) => {
+                if DateTime::parse_from_rfc3339(&live.started_at).is_err() {
+                    warn!(%message_id, started_at = %live.started_at, "Ignoring Kick live-start event with invalid started_at");
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
                 let event_id = canonical_live_event_id(
                     live.broadcaster.user_id,
                     Some(&live.started_at),
@@ -492,6 +496,8 @@ async fn poll_active_streams(state: &AppState) -> Result<(), String> {
                 let started_at = stream.get("started_at").and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
                     .ok_or_else(|| format!("Kick livestream response omitted started_at for broadcaster {broadcaster_id}"))?;
+                DateTime::parse_from_rfc3339(started_at)
+                    .map_err(|error| format!("Kick returned invalid started_at for broadcaster {broadcaster_id}: {error}"))?;
                 let was_live = previous.map(|(is_live, _, _)| *is_live).unwrap_or(false);
                 let changed_stream = previous.is_some_and(|(_, previous_id, previous_started_at)| {
                     previous_id.as_deref().is_some_and(|previous_id| previous_id != stream_id)
@@ -903,6 +909,12 @@ mod tests {
             "started_at":"2026-12-11T11:00:00Z"
         })).unwrap();
         assert!(live.is_live);
+    }
+
+    #[test]
+    fn kick_started_at_must_be_rfc3339() {
+        assert!(DateTime::parse_from_rfc3339("2026-12-11T11:00:00Z").is_ok());
+        assert!(DateTime::parse_from_rfc3339("not-a-time").is_err());
     }
 
     #[test]
