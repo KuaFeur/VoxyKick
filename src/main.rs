@@ -529,7 +529,7 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
     info!(callback = %format!("{}/webhooks/kick", state.public_url.trim_end_matches('/')), "Synchronizing Kick live-start subscriptions");
 
     for broadcaster_id in &state.broadcaster_ids {
-        let known: Option<String> = sqlx::query_scalar(
+        let known: Option<i64> = sqlx::query_scalar(
             "SELECT broadcaster_user_id FROM kick_subscriptions WHERE broadcaster_user_id=$1"
         ).bind(broadcaster_id).fetch_optional(&state.pool).await.map_err(|e| e.to_string())?;
         if known.is_some() {
