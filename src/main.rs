@@ -355,8 +355,6 @@ async fn verify_kick_signature(
     body: &[u8],
     signature_b64: &str,
 ) -> Result<(), String> {
-    let signature_bytes = STANDARD.decode(signature_b64).map_err(|e| format!("invalid base64 signature: {e}"))?;
-    let signature = Signature::try_from(signature_bytes.as_slice()).map_err(|e| format!("invalid signature: {e}"))?;
     let key = {
         let cached = state.public_key.read().await;
         match cached.as_ref() {
@@ -367,13 +365,13 @@ async fn verify_kick_signature(
             }
         }
     };
-    if verify_signature_with_key(&key, message_id, timestamp, body, &signature).is_ok() {
+    if verify_signature_with_key(&key, message_id, timestamp, body, signature_b64).is_ok() {
         return Ok(());
     }
 
     // Kick can rotate its signing key at any time; refresh once before rejecting.
     let refreshed_key = refresh_public_key(state).await?;
-    verify_signature_with_key(&refreshed_key, message_id, timestamp, body, &signature)
+    verify_signature_with_key(&refreshed_key, message_id, timestamp, body, signature_b64)
         .map_err(|_| "signature mismatch after public-key refresh".to_string())
 }
 
@@ -786,7 +784,7 @@ mod tests {
     #[test]
     fn kick_rsa_signature_accepts_original_payload_and_rejects_tampering() {
         use rsa::{pkcs1v15::SigningKey, pkcs8::DecodePrivateKey, RsaPrivateKey};
-        use signature::Signer;
+        use signature::{SignatureEncoding, Signer};
 
         let private = RsaPrivateKey::from_pkcs8_pem(
             include_str!("../tests/fixtures/test-private.pem")
