@@ -896,6 +896,133 @@ mod tests {
         pool.close().await;
     }
 
+    #[tokio::test]
+    async fn signed_kick_webhook_is_durable_and_deduplicates_api_fallback() {
+        use axum::http::HeaderValue;
+        use rsa::{pkcs1v15::SigningKey, pkcs8::DecodePrivateKey, RsaPrivateKey};
+        use signature::{SignatureEncoding, Signer};
+
+        let (Ok(host), Ok(password), Ok(user), Ok(database)) = (
+            env::var("POSTGRES_HOST"),
+            env::var("POSTGRES_PASSWORD"),
+            env::var("POSTGRES_USER"),
+            env::var("POSTGRES_DB"),
+        ) else {
+            return;
+        };
+        let port = env::var("POSTGRES_PORT").unwrap_or_else(|_| "5432".into()).parse().unwrap();
+        let pool = PgPoolOptions::new().max_connections(4)
+            .connect_with(
+                sqlx::postgres::PgConnectOptions::new()
+                    .host(&host).port(port).username(&user).password(&password).database(&database)
+            ).await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+        let broadcaster_id = 9876543210456_i64;
+        let message_id = format!("test-webhook-{}", Utc::now().timestamp_nanos_opt().unwrap());
+        let started_at = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let payload = json!({
+            "broadcaster": {
+                "user_id": broadcaster_id,
+                "username": "voxykick-test",
+                "channel_slug": "voxykick-test",
+                "is_verified": false,
+                "is_anonymous": false
+            },
+            "is_live": true,
+            "title": "VoxyKick integration test",
+            "started_at": started_at,
+            "ended_at": null
+        });
+        let body = serde_json::to_vec(&payload).unwrap();
+
+        let private = RsaPrivateKey::from_pkcs8_pem(
+            include_str!("../tests/fixtures/test-private.pem")
+        ).unwrap();
+        let public = RsaPublicKey::from(&private);
+        let mut signed = Vec::new();
+        signed.extend_from_slice(message_id.as_bytes());
+        signed.push(b'.');
+        signed.extend_from_slice(timestamp.as_bytes());
+        signed.push(b'.');
+        signed.extend_from_slice(&body);
+        let signature = SigningKey::<Sha256>::new(private).sign(&signed);
+        let encoded_signature = STANDARD.encode(signature.to_bytes());
+
+        let mut headers = HeaderMap::new();
+        headers.insert("Kick-Event-Type", HeaderValue::from_static("livestream.status.updated"));
+        headers.insert("Kick-Event-Message-Id", HeaderValue::from_str(&message_id).unwrap());
+        headers.insert("Kick-Event-Message-Timestamp", HeaderValue::from_str(&timestamp).unwrap());
+        headers.insert("Kick-Event-Signature", HeaderValue::from_str(&encoded_signature).unwrap());
+        headers.insert("Kick-Event-Subscription-Id", HeaderValue::from_static("test-subscription"));
+
+        let state = AppState {
+            pool: pool.clone(),
+            client: reqwest::Client::new(),
+            target_url: "https://example.invalid/voxykick-test".into(),
+            target_token: None,
+            kick_client_id: "test-client".into(),
+            kick_client_secret: "test-secret".into(),
+            broadcaster_ids: vec![broadcaster_id],
+            public_url: "https://example.invalid".into(),
+            token_cache: Arc::new(Mutex::new(None)),
+            public_key: Arc::new(RwLock::new(Some((public, Instant::now())))),
+            public_key_refresh: Arc::new(Mutex::new(())),
+            delivery_notify: Arc::new(Notify::new()),
+        };
+
+        let first = kick_webhook(
+            State(state.clone()),
+            headers.clone(),
+            Bytes::from(body.clone())
+        ).await;
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let event_id = canonical_live_event_id(broadcaster_id, Some(&started_at), &message_id);
+        let delivery_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM deliveries WHERE message_id=$1"
+        ).bind(&event_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(delivery_count, 1);
+
+        let duplicate = kick_webhook(
+            State(state.clone()),
+            headers,
+            Bytes::from(body)
+        ).await;
+        assert_eq!(duplicate.status(), StatusCode::OK);
+
+        let polled_payload = json!({
+            "provider": "kick",
+            "event": "live.started",
+            "event_id": event_id
+        });
+        enqueue_polled_event(
+            &state,
+            &event_id,
+            broadcaster_id,
+            "test-stream-id",
+            &started_at,
+            &polled_payload
+        ).await.unwrap();
+
+        let final_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM deliveries WHERE message_id=$1"
+        ).bind(&event_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(final_count, 1);
+
+        let live_state: bool = sqlx::query_scalar(
+            "SELECT is_live FROM live_state WHERE broadcaster_user_id=$1"
+        ).bind(broadcaster_id).fetch_one(&pool).await.unwrap();
+        assert!(live_state);
+
+        sqlx::query("DELETE FROM webhook_inbox WHERE message_id = ANY($1)")
+            .bind(vec![message_id, event_id]).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM live_state WHERE broadcaster_user_id=$1")
+            .bind(broadcaster_id).execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+
     #[test]
     fn timestamp_rejects_invalid_values() {
         assert!(!timestamp_is_fresh("not-a-timestamp"));
