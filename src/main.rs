@@ -1,0 +1,345 @@
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use chrono::{DateTime, Utc};
+use rsa::{
+    pkcs1v15::{Signature, VerifyingKey},
+    pkcs8::DecodePublicKey,
+    RsaPublicKey,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::Sha256;
+use signature::Verifier;
+use sqlx::{postgres::PgPoolOptions, PgPool};
+use std::{env, net::SocketAddr, sync::Arc, time::{Duration, Instant}};
+use tokio::sync::RwLock;
+use tracing::{error, info, warn};
+
+const KICK_PUBLIC_KEY_URL: &str = "https://api.kick.com/public/v1/public-key";
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_CLOCK_SKEW_SECONDS: i64 = 300;
+
+#[derive(Clone)]
+struct Config {
+    port: u16,
+    target_url: String,
+    pg_password: String,
+    pg_user: String,
+    pg_database: String,
+    pg_host: String,
+    pg_port: u16,
+}
+
+impl Config {
+    fn from_env() -> Result<Self, String> {
+        Ok(Self {
+            port: env::var("PORT").unwrap_or_else(|_| "8080".into()).parse().map_err(|e| format!("invalid PORT: {e}"))?,
+            target_url: env::var("TARGET_WEBHOOK_URL").map_err(|_| "TARGET_WEBHOOK_URL is required".to_string())?,
+            pg_password: env::var("POSTGRES_PASSWORD").map_err(|_| "POSTGRES_PASSWORD is required".to_string())?,
+            pg_user: env::var("POSTGRES_USER").unwrap_or_else(|_| "voxykick".into()),
+            pg_database: env::var("POSTGRES_DB").unwrap_or_else(|_| "voxykick".into()),
+            pg_host: env::var("POSTGRES_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+            pg_port: env::var("POSTGRES_PORT").unwrap_or_else(|_| "5432".into()).parse().map_err(|e| format!("invalid POSTGRES_PORT: {e}"))?,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    pool: PgPool,
+    client: reqwest::Client,
+    target_url: String,
+    public_key: Arc<RwLock<Option<(RsaPublicKey, Instant)>>>,
+}
+
+#[derive(Deserialize)]
+struct LiveStatus {
+    broadcaster: Broadcaster,
+    is_live: bool,
+    title: Option<String>,
+    started_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Broadcaster {
+    user_id: i64,
+    username: String,
+    channel_slug: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(env::var("RUST_LOG").unwrap_or_else(|_| "info,sqlx=warn".into()))
+        .init();
+
+    let config = Config::from_env().map_err(std::io::Error::other)?;
+    let pool = PgPoolOptions::new()
+        .max_connections(10)
+        .connect_with(
+            sqlx::postgres::PgConnectOptions::new()
+                .host(&config.pg_host)
+                .port(config.pg_port)
+                .username(&config.pg_user)
+                .password(&config.pg_password)
+                .database(&config.pg_database),
+        )
+        .await?;
+
+    sqlx::migrate!("./migrations").run(&pool).await?;
+
+    let state = AppState {
+        pool,
+        client: reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .user_agent(concat!("VoxyKick/", env!("CARGO_PKG_VERSION")))
+            .build()?,
+        target_url: config.target_url,
+        public_key: Arc::new(RwLock::new(None)),
+    };
+
+    tokio::spawn(delivery_worker(state.clone()));
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/webhooks/kick", post(kick_webhook))
+        .with_state(state);
+
+    let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
+    info!(%addr, "VoxyKick HTTP server starting");
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn health() -> impl IntoResponse {
+    (StatusCode::OK, Json(json!({"status":"ok","service":"VoxyKick"})))
+}
+
+async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if body.len() > MAX_BODY_BYTES {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+
+    let event_type = header(&headers, "Kick-Event-Type").unwrap_or_default();
+    if event_type == "webhook_callback_verification" {
+        let value: Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        return value.get("challenge")
+            .and_then(Value::as_str)
+            .map(|challenge| ([(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")], challenge.to_owned()).into_response())
+            .unwrap_or_else(|| StatusCode::BAD_REQUEST.into_response());
+    }
+
+    let message_id = match header(&headers, "Kick-Event-Message-Id") {
+        Some(v) if !v.is_empty() => v,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let timestamp = match header(&headers, "Kick-Event-Message-Timestamp") {
+        Some(v) => v,
+        None => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let signature = match header(&headers, "Kick-Event-Signature") {
+        Some(v) => v,
+        None => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let subscription_id = header(&headers, "Kick-Event-Subscription-Id");
+
+    if !timestamp_is_fresh(&timestamp) {
+        warn!(%message_id, "Rejected stale Kick webhook");
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
+    if let Err(err) = verify_kick_signature(&state, &message_id, &timestamp, &body, &signature).await {
+        warn!(%message_id, error = %err, "Rejected invalid Kick webhook signature");
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+
+    let inserted = match sqlx::query(
+        "INSERT INTO webhook_inbox (message_id, subscription_id, event_type, payload) VALUES ($1,$2,$3,$4) ON CONFLICT (message_id) DO NOTHING"
+    )
+    .bind(&message_id)
+    .bind(subscription_id)
+    .bind(&event_type)
+    .bind(&payload)
+    .execute(&state.pool)
+    .await {
+        Ok(result) => result.rows_affected() == 1,
+        Err(err) => {
+            error!(%message_id, error = %err, "Could not persist Kick webhook");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+
+    if !inserted {
+        return StatusCode::OK.into_response();
+    }
+
+    if event_type == "livestream.status.updated" {
+        match serde_json::from_value::<LiveStatus>(payload.clone()) {
+            Ok(live) if live.is_live => {
+                let normalized = json!({
+                    "provider": "kick",
+                    "event": "live.started",
+                    "event_id": message_id,
+                    "broadcaster": {
+                        "id": live.broadcaster.user_id,
+                        "username": live.broadcaster.username,
+                        "slug": live.broadcaster.channel_slug
+                    },
+                    "title": live.title,
+                    "started_at": live.started_at,
+                    "received_at": Utc::now()
+                });
+                if let Err(err) = sqlx::query(
+                    "INSERT INTO deliveries (message_id, target_url, payload) VALUES ($1,$2,$3) ON CONFLICT (message_id) DO NOTHING"
+                )
+                .bind(&message_id)
+                .bind(&state.target_url)
+                .bind(normalized)
+                .execute(&state.pool)
+                .await {
+                    error!(%message_id, error = %err, "Could not queue live-start notification");
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
+            Ok(_) => {}
+            Err(err) => warn!(%message_id, error = %err, "Ignoring malformed livestream status payload"),
+        }
+    }
+
+    StatusCode::OK.into_response()
+}
+
+fn header(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get(name)?.to_str().ok().map(str::to_owned)
+}
+
+fn timestamp_is_fresh(timestamp: &str) -> bool {
+    let Ok(parsed) = DateTime::parse_from_rfc3339(timestamp) else { return false; };
+    Utc::now().signed_duration_since(parsed.with_timezone(&Utc)).num_seconds().abs() <= MAX_CLOCK_SKEW_SECONDS
+}
+
+async fn verify_kick_signature(
+    state: &AppState,
+    message_id: &str,
+    timestamp: &str,
+    body: &[u8],
+    signature_b64: &str,
+) -> Result<(), String> {
+    let signature_bytes = STANDARD.decode(signature_b64).map_err(|e| format!("invalid base64 signature: {e}"))?;
+    let signature = Signature::try_from(signature_bytes.as_slice()).map_err(|e| format!("invalid signature: {e}"))?;
+    let key = {
+        let cached = state.public_key.read().await;
+        match cached.as_ref() {
+            Some((key, fetched_at)) if fetched_at.elapsed() < Duration::from_secs(6 * 60 * 60) => key.clone(),
+            _ => {
+                drop(cached);
+                refresh_public_key(state).await?
+            }
+        }
+    };
+    let signed = format!("{message_id}.{timestamp}.{}", String::from_utf8_lossy(body));
+    VerifyingKey::<Sha256>::new(key)
+        .verify(signed.as_bytes(), &signature)
+        .map_err(|_| "signature mismatch".to_string())
+}
+
+async fn refresh_public_key(state: &AppState) -> Result<RsaPublicKey, String> {
+    let response = state.client.get(KICK_PUBLIC_KEY_URL).send().await.map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("Kick public-key endpoint returned {}", response.status()));
+    }
+    let pem = response.text().await.map_err(|e| e.to_string())?;
+    let key = RsaPublicKey::from_public_key_pem(&pem).map_err(|e| format!("could not parse Kick public key: {e}"))?;
+    *state.public_key.write().await = Some((key.clone(), Instant::now()));
+    Ok(key)
+}
+
+async fn delivery_worker(state: AppState) {
+    loop {
+        match claim_deliveries(&state.pool).await {
+            Ok(items) if items.is_empty() => tokio::time::sleep(Duration::from_millis(500)).await,
+            Ok(items) => {
+                for item in items {
+                    let result = state.client.post(&item.target_url).json(&item.payload)
+                        .header("X-VoxyKick-Event", "live.started")
+                        .header("X-VoxyKick-Event-Id", &item.message_id)
+                        .send().await;
+                    match result {
+                        Ok(response) if response.status().is_success() => {
+                            if let Err(err) = sqlx::query("UPDATE deliveries SET delivered_at=NOW(), last_error=NULL WHERE id=$1")
+                                .bind(item.id).execute(&state.pool).await {
+                                error!(delivery_id=item.id, error=%err, "Could not mark delivery complete");
+                            }
+                        }
+                        Ok(response) => retry_delivery(&state.pool, item.id, item.attempts, format!("destination returned {}", response.status())).await,
+                        Err(err) => retry_delivery(&state.pool, item.id, item.attempts, err.to_string()).await,
+                    }
+                }
+            }
+            Err(err) => {
+                error!(error = %err, "Delivery queue query failed");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+}
+
+struct Delivery {
+    id: i64,
+    message_id: String,
+    target_url: String,
+    payload: Value,
+    attempts: i32,
+}
+
+async fn claim_deliveries(pool: &PgPool) -> Result<Vec<Delivery>, sqlx::Error> {
+    let rows = sqlx::query_as::<_, (i64, String, String, Value, i32)>(
+        "WITH selected AS (SELECT id FROM deliveries WHERE delivered_at IS NULL AND next_attempt_at <= NOW() ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 10) UPDATE deliveries d SET attempts=d.attempts+1 FROM selected s WHERE d.id=s.id RETURNING d.id,d.message_id,d.target_url,d.payload,d.attempts"
+    ).fetch_all(pool).await?;
+    Ok(rows.into_iter().map(|(id,message_id,target_url,payload,attempts)| Delivery { id,message_id,target_url,payload,attempts }).collect())
+}
+
+async fn retry_delivery(pool: &PgPool, id: i64, attempts: i32, reason: String) {
+    let exponent = attempts.clamp(1, 10) as u32;
+    let delay = 2_i64.pow(exponent).min(3600);
+    if let Err(err) = sqlx::query(
+        "UPDATE deliveries SET last_error=$2, next_attempt_at=NOW() + ($3 * INTERVAL '1 second') WHERE id=$1"
+    ).bind(id).bind(reason).bind(delay).execute(pool).await {
+        error!(delivery_id=id, error=%err, "Could not schedule delivery retry");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_rejects_invalid_values() {
+        assert!(!timestamp_is_fresh("not-a-timestamp"));
+    }
+
+    #[test]
+    fn live_start_payload_requires_true() {
+        let live: LiveStatus = serde_json::from_value(json!({
+            "broadcaster":{"user_id":42,"username":"streamer","channel_slug":"streamer"},
+            "is_live":true
+        })).unwrap();
+        assert!(live.is_live);
+    }
+}

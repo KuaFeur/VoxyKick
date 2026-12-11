@@ -2,29 +2,75 @@
 
 Kick LIVE-start event gateway.
 
-## Scope
+VoxyKick detects **only the start of a Kick livestream** and forwards a normalized event to one configured HTTPS destination. End-of-live, chat, follow, subscription, gift and metadata events are intentionally ignored.
 
-VoxyKick is focused on detecting the **start of a Kick livestream** and forwarding a normalized event to the configured destination. LIVE-ended, chat, follow, subscription and gift events are outside the initial scope.
+## Runtime
 
-## Architecture
+- Rust, Tokio and Axum.
+- Embedded PostgreSQL **19**; no Redis dependency.
+- Official Kick webhook receiver at `POST /webhooks/kick`.
+- Kick's published RSA public key is fetched dynamically and cached for six hours; it is never hard-coded.
+- Signature verification uses the exact message ID, timestamp and raw request body.
+- Stale webhook timestamps are rejected and message IDs are persisted for idempotency.
+- Live-start notifications are written to a PostgreSQL outbox before acknowledgement.
+- Outbound delivery retries use exponential backoff and survive process restarts.
+- Health endpoint: `GET /health`.
 
-- **Primary signal:** Kick's official `livestream.status.updated` webhook, filtered to `is_live: true`.
-- **Verification:** validate Kick's webhook signature against its published public key.
-- **Recovery:** periodically reconcile webhook subscriptions and use the official API as a fallback for missed state changes.
-- **Persistence:** embedded **PostgreSQL 19**; no Redis dependency.
-- **Runtime:** Rust, Tokio and Axum, packaged as one container for Pelican/Pterodactyl.
-- **Delivery:** durable event storage, idempotency and retryable outbound webhook delivery.
+The webhook is the low-latency path. A separate API reconciliation/polling fallback is still being implemented; no end-to-end latency guarantee is made before real Kick events have been measured.
 
-The webhook is the low-latency path. Polling is a recovery mechanism, not the primary detector. No fixed end-to-end latency is promised until measured against real Kick live starts.
+## Configuration
 
-## PostgreSQL policy
+| Variable | Required | Default | Description |
+|---|---:|---|---|
+| `POSTGRES_PASSWORD` | Yes | — | Internal PostgreSQL password |
+| `POSTGRES_USER` | No | `voxykick` | Internal database user |
+| `POSTGRES_DB` | No | `voxykick` | Internal database name |
+| `PGDATA` | No | `/home/container/data/postgres` | Persistent PostgreSQL data directory |
+| `TARGET_WEBHOOK_URL` | Yes | — | HTTPS endpoint receiving normalized live-start events |
+| `PORT` | No | `8080` | HTTP listen port |
+| `RUST_LOG` | No | `info,sqlx=warn` | Log filter |
 
-PostgreSQL **19 is the required runtime major version** for VoxyKick, local development, CI and container deployments. The database remains internal to the container; do not expose port `5432`. Persist the configured data directory across restarts and upgrades.
+Configure the Kick application's webhook URL as:
 
-## Kick application configuration
+`https://YOUR_PUBLIC_HOST/webhooks/kick`
 
-The initial Pelican Egg will expose only the Kick application credentials and the public HTTPS callback URL. OAuth App Access Tokens and Kick's webhook public key will be obtained and refreshed automatically by the service. No per-streamer credentials are intended.
+The URL must be publicly reachable over HTTPS. Keep the PostgreSQL data directory persistent and do not expose port 5432.
+
+## Outbound event
+
+A successful live-start event is delivered as JSON:
+
+```json
+{
+  "provider": "kick",
+  "event": "live.started",
+  "event_id": "Kick message ID",
+  "broadcaster": {
+    "id": 123456789,
+    "username": "channel_name",
+    "slug": "channel_name"
+  },
+  "title": "Stream title",
+  "started_at": "2025-01-01T11:00:00+11:00",
+  "received_at": "2026-01-01T00:00:00Z"
+}
+```
+
+Delivery requests include `X-VoxyKick-Event` and `X-VoxyKick-Event-Id` headers.
+
+## Development
+
+```bash
+cargo fmt --all -- --check
+cargo check --all-targets
+cargo test --all-targets
+cargo clippy --all-targets -- -D warnings
+```
+
+PostgreSQL 19 is required for local development, CI and container deployments.
 
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
+
+Copyright 2026 Kua.

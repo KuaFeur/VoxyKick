@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be configured}"
+export PGDATA="${PGDATA:-/home/container/data/postgres}"
+export POSTGRES_USER="${POSTGRES_USER:-voxykick}"
+export POSTGRES_DB="${POSTGRES_DB:-voxykick}"
+
+mkdir -p "$PGDATA"
+chown postgres:postgres "$PGDATA"
+chmod 700 "$PGDATA"
+
+docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1 &
+PG_PID=$!
+
+shutdown() {
+  gosu postgres pg_ctl -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
+  wait "$PG_PID" 2>/dev/null || true
+}
+trap shutdown EXIT INT TERM
+
+until pg_isready -h 127.0.0.1 -p 5432 -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null 2>&1; do
+  if ! kill -0 "$PG_PID" 2>/dev/null; then
+    echo "PostgreSQL exited before becoming ready" >&2
+    exit 1
+  fi
+  sleep 1
+done
+
+exec gosu postgres /usr/local/bin/voxykick
