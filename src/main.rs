@@ -43,15 +43,21 @@ struct Config {
 
 impl Config {
     fn from_env() -> Result<Self, String> {
+        let mut broadcaster_ids = env::var("KICK_BROADCASTER_IDS").unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.parse::<i64>().map_err(|_| format!("invalid Kick broadcaster ID: {value}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        broadcaster_ids.sort_unstable();
+        broadcaster_ids.dedup();
+
         Ok(Self {
             port: env::var("PORT").unwrap_or_else(|_| "8080".into()).parse().map_err(|e| format!("invalid PORT: {e}"))?,
             target_url: env::var("TARGET_WEBHOOK_URL").map_err(|_| "TARGET_WEBHOOK_URL is required".to_string())?,
             kick_client_id: env::var("KICK_CLIENT_ID").map_err(|_| "KICK_CLIENT_ID is required".to_string())?,
             kick_client_secret: env::var("KICK_CLIENT_SECRET").map_err(|_| "KICK_CLIENT_SECRET is required".to_string())?,
-            broadcaster_ids: env::var("KICK_BROADCASTER_IDS").unwrap_or_default().split(',').filter_map(|v| {
-                let value = v.trim();
-                if value.is_empty() { None } else { value.parse::<i64>().ok() }
-            }).collect(),
+            broadcaster_ids,
             public_url: env::var("PUBLIC_URL").map_err(|_| "PUBLIC_URL is required".to_string())?,
             pg_password: env::var("POSTGRES_PASSWORD").map_err(|_| "POSTGRES_PASSWORD is required".to_string())?,
             pg_user: env::var("POSTGRES_USER").unwrap_or_else(|_| "voxykick".into()),
@@ -544,19 +550,22 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
             continue;
         }
 
-        let result: Value = response.json().await.unwrap_or(Value::Null);
-        let subscription_id = result.pointer("/data/0/subscription_id")
-            .or_else(|| result.pointer("/data/0/id"))
-            .or_else(|| result.get("subscription_id"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let result: Value = response.json().await.map_err(|e| format!("invalid subscription response for {broadcaster_id}: {e}"))?;
+        if let Some(api_error) = result.pointer("/data/0/error").and_then(Value::as_str) {
+            warn!(broadcaster_id, %api_error, "Kick did not create the live-start subscription");
+            continue;
+        }
+        let Some(subscription_id) = result.pointer("/data/0/subscription_id").and_then(Value::as_str) else {
+            warn!(broadcaster_id, response = %result, "Kick response did not confirm a subscription ID");
+            continue;
+        };
 
         sqlx::query(
             "INSERT INTO kick_subscriptions (broadcaster_user_id, subscription_id) VALUES ($1,$2) ON CONFLICT (broadcaster_user_id) DO NOTHING"
-        ).bind(broadcaster_id).bind(subscription_id.as_deref())
+        ).bind(broadcaster_id).bind(subscription_id)
             .execute(&state.pool).await.map_err(|e| e.to_string())?;
 
-        info!(broadcaster_id, subscription_id = ?subscription_id, "Kick live-start subscription registered");
+        info!(broadcaster_id, subscription_id, "Kick live-start subscription registered");
     }
     Ok(())
 }
