@@ -98,6 +98,6 @@ jobs:
           VERSION=$(docker exec voxykick-smoke bash -lc 'PGPASSWORD="$POSTGRES_PASSWORD" gosu postgres psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SHOW server_version_num"' | tr -d '[:space:]')
           test "$VERSION" -ge 190000
           test "$VERSION" -lt 200000
-          TABLES=$(docker exec voxykick-smoke bash -lc 'PGPASSWORD="$POSTGRES_PASSWORD" gosu postgres psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SELECT count(*) FROM information_schema.tables WHERE table_schema = '''public''' AND table_name IN ('''webhook_inbox''','''deliveries''','''kick_subscriptions''','''live_state''')"' | tr -d '[:space:]')
+          TABLES=$(docker exec voxykick-smoke bash -lc 'PGPASSWORD="$POSTGRES_PASSWORD" gosu postgres psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SELECT count(*) FROM information_schema.tables WHERE table_schema = $public$ AND table_name IN ($webhook_inbox$,$deliveries$,$kick_subscriptions$,$live_state$)"' | tr -d '[:space:]')
           test "$TABLES" = "4"
           echo "VoxyKick container, health endpoint, migrations and embedded PostgreSQL 19 smoke test passed."
