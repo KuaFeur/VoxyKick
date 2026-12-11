@@ -429,6 +429,14 @@ async fn refresh_public_key(state: &AppState, force: bool) -> Result<RsaPublicKe
     Ok(key)
 }
 
+fn stream_start_is_recent(started_at: &str, now: DateTime<Utc>) -> bool {
+    let Ok(started_at) = DateTime::parse_from_rfc3339(started_at) else {
+        return false;
+    };
+    let age_seconds = now.signed_duration_since(started_at.with_timezone(&Utc)).num_seconds();
+    (-MAX_CLOCK_SKEW_SECONDS..=60).contains(&age_seconds)
+}
+
 fn canonical_live_event_id(broadcaster_id: i64, started_at: Option<&str>, fallback: &str) -> String {
     let canonical_time = started_at
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
@@ -498,13 +506,21 @@ async fn poll_active_streams(state: &AppState) -> Result<(), String> {
                     .ok_or_else(|| format!("Kick livestream response omitted started_at for broadcaster {broadcaster_id}"))?;
                 DateTime::parse_from_rfc3339(started_at)
                     .map_err(|error| format!("Kick returned invalid started_at for broadcaster {broadcaster_id}: {error}"))?;
+                let first_observation = previous.is_none();
                 let was_live = previous.map(|(is_live, _, _)| *is_live).unwrap_or(false);
                 let changed_stream = previous.is_some_and(|(_, previous_id, previous_started_at)| {
                     previous_id.as_deref().is_some_and(|previous_id| previous_id != stream_id)
                         || previous_started_at.as_deref().is_some_and(|previous_started_at| previous_started_at != started_at)
                 });
+                // A cold start must establish a baseline instead of announcing every
+                // broadcaster who was already live before this instance started.
+                let should_emit = if first_observation {
+                    stream_start_is_recent(started_at, Utc::now())
+                } else {
+                    !was_live || changed_stream
+                };
 
-                if !was_live || changed_stream {
+                if should_emit {
                     let username = stream.pointer("/broadcaster_user/username").and_then(Value::as_str).unwrap_or_default();
                     let slug = stream.pointer("/channel/slug").and_then(Value::as_str).unwrap_or_default();
                     let event_id = canonical_live_event_id(*broadcaster_id, Some(started_at), stream_id);
@@ -1071,6 +1087,15 @@ mod tests {
     fn kick_started_at_must_be_rfc3339() {
         assert!(DateTime::parse_from_rfc3339("2026-12-11T11:00:00Z").is_ok());
         assert!(DateTime::parse_from_rfc3339("not-a-time").is_err());
+    }
+
+    #[test]
+    fn first_poll_only_emits_recent_stream_starts() {
+        let now = Utc::now();
+        let recent = (now - chrono::Duration::seconds(30)).to_rfc3339();
+        let old = (now - chrono::Duration::minutes(10)).to_rfc3339();
+        assert!(stream_start_is_recent(&recent, now));
+        assert!(!stream_start_is_recent(&old, now));
     }
 
     #[test]
