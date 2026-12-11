@@ -10,7 +10,7 @@ VoxyKick detects **only the start of a Kick livestream** and forwards a normaliz
 - Embedded PostgreSQL **19**; no Redis dependency.
 - Official Kick webhook receiver at `POST /webhooks/kick`.
 - Kick App Access Tokens are obtained through the client-credentials flow and refreshed automatically.
-- The service registers `livestream.status.updated` webhook subscriptions for the configured broadcaster IDs.
+- The service registers and reconciles `livestream.status.updated` webhook subscriptions for configured broadcaster IDs, tracking locally confirmed registrations to avoid duplicate creates during Kick listing delays.
 - Kick's published RSA public key is fetched dynamically, cached for six hours and refreshed once after a signature mismatch; it is never hard-coded.
 - Signature verification uses the exact message ID, timestamp and raw request body.
 - Stale webhook timestamps are rejected and message IDs are persisted for idempotency.
