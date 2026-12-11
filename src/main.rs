@@ -30,6 +30,10 @@ const MAX_CLOCK_SKEW_SECONDS: i64 = 300;
 struct Config {
     port: u16,
     target_url: String,
+    kick_client_id: String,
+    kick_client_secret: String,
+    broadcaster_ids: Vec<i64>,
+    public_url: String,
     pg_password: String,
     pg_user: String,
     pg_database: String,
