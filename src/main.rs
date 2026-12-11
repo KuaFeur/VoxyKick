@@ -324,9 +324,15 @@ async fn verify_kick_signature(
     signed.extend_from_slice(timestamp.as_bytes());
     signed.push(b'.');
     signed.extend_from_slice(body);
-    VerifyingKey::<Sha256>::new(key)
+    if VerifyingKey::<Sha256>::new(key).verify(&signed, &signature).is_ok() {
+        return Ok(());
+    }
+
+    // Kick can rotate its signing key at any time; refresh once before rejecting.
+    let refreshed_key = refresh_public_key(state).await?;
+    VerifyingKey::<Sha256>::new(refreshed_key)
         .verify(&signed, &signature)
-        .map_err(|_| "signature mismatch".to_string())
+        .map_err(|_| "signature mismatch after public-key refresh".to_string())
 }
 
 async fn refresh_public_key(state: &AppState) -> Result<RsaPublicKey, String> {
@@ -377,7 +383,8 @@ async fn poll_active_streams(state: &AppState) -> Result<(), String> {
             continue;
         }
         let response: Value = response.json().await.map_err(|e| format!("invalid Kick livestream response: {e}"))?;
-        let streams = response.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
+        let streams = response.get("data").and_then(Value::as_array).cloned()
+            .ok_or_else(|| "Kick livestream response did not contain a data array".to_string())?;
 
         for broadcaster_id in chunk {
             let stream = streams.iter().find(|stream| {
@@ -621,5 +628,12 @@ mod tests {
             "is_live":true
         })).unwrap();
         assert!(live.is_live);
+    }
+
+    #[test]
+    fn canonical_event_id_normalizes_equivalent_timestamps() {
+        let first = canonical_live_event_id(42, Some("2026-12-11T12:00:00+01:00"), "fallback-a");
+        let second = canonical_live_event_id(42, Some("2026-12-11T11:00:00Z"), "fallback-b");
+        assert_eq!(first, second);
     }
 }
