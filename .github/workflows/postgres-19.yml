@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Assert PostgreSQL 19
         run: |
-          docker run --rm --network host postgres:19 \
+          docker run --rm --network host -e PGPASSWORD postgres:19 \
             psql -h 127.0.0.1 -U voxykick -d voxykick_ci -Atc "SHOW server_version_num" \
             | awk '{ if ($1 < 190000 || $1 >= 200000) exit 1; print "PostgreSQL " substr($1,1,2) " verified" }'
         env:
