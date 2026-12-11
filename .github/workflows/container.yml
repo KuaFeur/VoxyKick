@@ -53,3 +53,51 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Build smoke-test image
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: voxykick:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test container and PostgreSQL 19
+        if: github.event_name == 'pull_request'
+        run: |
+          set -Eeuo pipefail
+          docker run -d --name voxykick-smoke \
+            -e PORT=8080 \
+            -e POSTGRES_PASSWORD=voxykick-smoke-password-123 \
+            -e KICK_CLIENT_ID=smoke-client-id \
+            -e KICK_CLIENT_SECRET=smoke-client-secret-123456 \
+            -e KICK_BROADCASTER_IDS= \
+            -e PUBLIC_URL=https://example.invalid \
+            -e TARGET_WEBHOOK_URL=https://example.invalid/events \
+            -p 18080:8080 voxykick:smoke
+          cleanup() {
+            docker logs voxykick-smoke 2>/dev/null || true
+            docker rm -f voxykick-smoke 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          READY=0
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:18080/health | grep -q '"database":"ok"'; then
+              READY=1
+              break
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' voxykick-smoke 2>/dev/null || true)" != "true" ]; then
+              echo "VoxyKick container exited before becoming healthy."
+              docker logs voxykick-smoke 2>&1 || true
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$READY" = "1"
+          VERSION=$(docker exec voxykick-smoke bash -lc 'PGPASSWORD="$POSTGRES_PASSWORD" gosu postgres psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SHOW server_version_num"' | tr -d '[:space:]')
+          test "$VERSION" -ge 190000
+          test "$VERSION" -lt 200000
+          TABLES=$(docker exec voxykick-smoke bash -lc 'PGPASSWORD="$POSTGRES_PASSWORD" gosu postgres psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SELECT count(*) FROM information_schema.tables WHERE table_schema = '''public''' AND table_name IN ('''webhook_inbox''','''deliveries''','''kick_subscriptions''','''live_state''')"' | tr -d '[:space:]')
+          test "$TABLES" = "4"
+          echo "VoxyKick container, health endpoint, migrations and embedded PostgreSQL 19 smoke test passed."
