@@ -273,7 +273,7 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
     // which can temporarily omit subscriptions that Kick accepted.
     if let Some(subscription_id) = subscription_id.as_deref() {
         if let Err(err) = sqlx::query(
-            "UPDATE kick_subscriptions SET last_seen_at=NOW() WHERE subscription_id=$1"
+            "UPDATE kick_subscriptions SET last_webhook_at=NOW() WHERE subscription_id=$1"
         ).bind(subscription_id).execute(&mut *tx).await {
             error!(%message_id, error = %err, "Could not record observed Kick subscription");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -1034,7 +1034,7 @@ mod tests {
         assert_eq!(first.status(), StatusCode::OK);
 
         let subscription_observed: bool = sqlx::query_scalar(
-            "SELECT last_seen_at IS NOT NULL FROM kick_subscriptions WHERE broadcaster_user_id=$1"
+            "SELECT last_webhook_at IS NOT NULL FROM kick_subscriptions WHERE broadcaster_user_id=$1"
         ).bind(broadcaster_id).fetch_one(&pool).await.unwrap();
         assert!(subscription_observed);
 
