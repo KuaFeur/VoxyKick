@@ -48,8 +48,17 @@ impl Config {
             .split(',')
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(|value| value.parse::<i64>().map_err(|_| format!("invalid Kick broadcaster ID: {value}")))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|value| {
+                let id = value.parse::<i64>().map_err(|_| format!("invalid Kick broadcaster ID: {value}"))?;
+                if id <= 0 {
+                    return Err(format!("Kick broadcaster ID must be positive: {value}"));
+                }
+                Ok(id)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if broadcaster_ids.len() > 10_000 {
+            return Err("KICK_BROADCASTER_IDS exceeds Kick's 10,000 subscription limit".into());
+        }
         broadcaster_ids.sort_unstable();
         broadcaster_ids.dedup();
 
