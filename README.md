@@ -11,14 +11,14 @@ VoxyKick detects **only the start of a Kick livestream** and forwards a normaliz
 - Official Kick webhook receiver at `POST /webhooks/kick`.
 - Kick App Access Tokens are obtained through the client-credentials flow and refreshed automatically.
 - The service registers `livestream.status.updated` webhook subscriptions for the configured broadcaster IDs.
-- Kick's published RSA public key is fetched dynamically and cached for six hours; it is never hard-coded.
+- Kick's published RSA public key is fetched dynamically, cached for six hours and refreshed once after a signature mismatch; it is never hard-coded.
 - Signature verification uses the exact message ID, timestamp and raw request body.
 - Stale webhook timestamps are rejected and message IDs are persisted for idempotency.
 - Live-start notifications are written to a PostgreSQL outbox before acknowledgement.
 - Outbound delivery retries use exponential backoff and survive process restarts.
 - Health endpoint: `GET /health`.
 
-The webhook is the low-latency path. A separate API reconciliation/polling fallback is still being implemented; no end-to-end latency guarantee is made before real Kick events have been measured.
+The webhook is the low-latency path. The official Kick API is also polled every 30 seconds as a recovery path for missed webhook events (up to 100 broadcaster IDs per request). Webhook and polling detections share a canonical broadcaster/start-time event key to suppress duplicates. No end-to-end latency guarantee is made before real Kick events have been measured.
 
 ## Configuration
 
@@ -30,7 +30,7 @@ The webhook is the low-latency path. A separate API reconciliation/polling fallb
 | `PGDATA` | No | `/home/container/data/postgres` | Persistent PostgreSQL data directory |
 | `KICK_CLIENT_ID` | Yes | — | Kick application Client ID |
 | `KICK_CLIENT_SECRET` | Yes | — | Kick application Client Secret |
-| `KICK_BROADCASTER_IDS` | No | empty | Comma-separated numeric Kick broadcaster IDs to subscribe to |
+| `KICK_BROADCASTER_IDS` | Yes | — | Comma-separated numeric Kick broadcaster IDs to subscribe to and reconcile |
 | `PUBLIC_URL` | Yes | — | Public HTTPS base URL hosting the webhook receiver |
 | `TARGET_WEBHOOK_URL` | Yes | — | HTTPS endpoint receiving normalized live-start events |
 | `PORT` | No | `8080` | HTTP listen port |
@@ -50,7 +50,7 @@ A successful live-start event is delivered as JSON:
 {
   "provider": "kick",
   "event": "live.started",
-  "event_id": "Kick message ID",
+  "event_id": "live-start:123456789:2025-01-01T00:00:00.000000000Z",
   "broadcaster": {
     "id": 123456789,
     "username": "channel_name",
