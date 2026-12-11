@@ -86,9 +86,15 @@ jobs:
             sleep 2
           done
           test "$READY" = "1"
+          CHALLENGE=$(curl --fail --silent --show-error -X POST \
+            -H 'Kick-Event-Type: webhook_callback_verification' \
+            -H 'Content-Type: application/json' \
+            --data '{"challenge":"voxykick-smoke-challenge"}' \
+            http://127.0.0.1:18080/webhooks/kick)
+          test "$CHALLENGE" = "voxykick-smoke-challenge"
           VERSION=$(docker exec voxykick-smoke bash -lc 'PGPASSWORD="$POSTGRES_PASSWORD" gosu postgres psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SHOW server_version_num"' | tr -d '[:space:]')
           test "$VERSION" -ge 190000
           test "$VERSION" -lt 200000
-          TABLES=$(docker exec voxykick-smoke bash -lc 'PGPASSWORD="$POSTGRES_PASSWORD" gosu postgres psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SELECT count(*) FROM information_schema.tables WHERE table_schema = $public$ AND table_name IN ($webhook_inbox$,$deliveries$,$kick_subscriptions$,$live_state$)"' | tr -d '[:space:]')
+          TABLES=$(docker exec voxykick-smoke bash -lc 'PGPASSWORD="$POSTGRES_PASSWORD" gosu postgres psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SELECT count(*) FROM information_schema.tables WHERE table_schema = $q$public$q$ AND table_name IN ($q$webhook_inbox$q$,$q$deliveries$q$,$q$kick_subscriptions$q$,$q$live_state$q$)"' | tr -d '[:space:]')
           test "$TABLES" = "4"
           echo "VoxyKick container, health endpoint, migrations and embedded PostgreSQL 19 smoke test passed."
