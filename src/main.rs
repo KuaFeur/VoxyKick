@@ -169,6 +169,13 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
 
+    let mut tx = match state.pool.begin().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            error!(%message_id, error = %err, "Could not start webhook transaction");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
     let inserted = match sqlx::query(
         "INSERT INTO webhook_inbox (message_id, subscription_id, event_type, payload) VALUES ($1,$2,$3,$4) ON CONFLICT (message_id) DO NOTHING"
     )
@@ -176,7 +183,7 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
     .bind(subscription_id)
     .bind(&event_type)
     .bind(&payload)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await {
         Ok(result) => result.rows_affected() == 1,
         Err(err) => {
@@ -186,6 +193,7 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
     };
 
     if !inserted {
+        let _ = tx.commit().await;
         return StatusCode::OK.into_response();
     }
 
@@ -211,7 +219,7 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
                 .bind(&message_id)
                 .bind(&state.target_url)
                 .bind(normalized)
-                .execute(&state.pool)
+                .execute(&mut *tx)
                 .await {
                     error!(%message_id, error = %err, "Could not queue live-start notification");
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -222,6 +230,10 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
         }
     }
 
+    if let Err(err) = tx.commit().await {
+        error!(%message_id, error = %err, "Could not commit webhook transaction");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     StatusCode::OK.into_response()
 }
 
@@ -253,9 +265,14 @@ async fn verify_kick_signature(
             }
         }
     };
-    let signed = format!("{message_id}.{timestamp}.{}", String::from_utf8_lossy(body));
+    let mut signed = Vec::with_capacity(message_id.len() + timestamp.len() + body.len() + 2);
+    signed.extend_from_slice(message_id.as_bytes());
+    signed.push(b'.');
+    signed.extend_from_slice(timestamp.as_bytes());
+    signed.push(b'.');
+    signed.extend_from_slice(body);
     VerifyingKey::<Sha256>::new(key)
-        .verify(signed.as_bytes(), &signature)
+        .verify(&signed, &signature)
         .map_err(|_| "signature mismatch".to_string())
 }
 
