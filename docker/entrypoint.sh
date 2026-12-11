@@ -24,7 +24,7 @@ APP_PID=""
 shutdown() {
   if [[ -n "$APP_PID" ]]; then
     kill -TERM "$APP_PID" 2>/dev/null || true
-    wait "$APP_PID" 2>/dev/null || true
+    wait -n "$APP_PID" "$PG_PID" 2>/dev/null || true
   fi
   gosu postgres pg_ctl -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
   wait "$PG_PID" 2>/dev/null || true
