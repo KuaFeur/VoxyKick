@@ -682,7 +682,7 @@ async fn delivery_worker(state: AppState) {
             Ok(items) if items.is_empty() => {
                 tokio::select! {
                     _ = state.delivery_notify.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {},
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {},
                 }
             },
             Ok(items) => {
