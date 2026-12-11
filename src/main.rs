@@ -19,7 +19,7 @@ use sha2::Sha256;
 use signature::Verifier;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::{env, net::SocketAddr, sync::Arc, time::{Duration, Instant}};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tracing::{error, info, warn};
 
 const KICK_PUBLIC_KEY_URL: &str = "https://api.kick.com/public/v1/public-key";
@@ -102,6 +102,7 @@ struct AppState {
     public_url: String,
     token_cache: Arc<Mutex<Option<CachedToken>>>,
     public_key: Arc<RwLock<Option<(RsaPublicKey, Instant)>>>,
+    delivery_notify: Arc<Notify>,
 }
 
 #[derive(Deserialize)]
@@ -155,6 +156,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         public_url: config.public_url,
         token_cache: Arc::new(Mutex::new(None)),
         public_key: Arc::new(RwLock::new(None)),
+        delivery_notify: Arc::new(Notify::new()),
     };
 
     tokio::spawn(delivery_worker(state.clone()));
@@ -230,6 +232,7 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
 
+    let mut queued_live_event = false;
     let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
         Err(err) => {
@@ -303,6 +306,7 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
                     }
                 };
                 if event_inserted {
+                    queued_live_event = true;
                     if let Err(err) = sqlx::query(
                         "INSERT INTO deliveries (message_id, target_url, payload) VALUES ($1,$2,$3) ON CONFLICT (message_id) DO NOTHING"
                     )
@@ -324,6 +328,9 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
     if let Err(err) = tx.commit().await {
         error!(%message_id, error = %err, "Could not commit webhook transaction");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if queued_live_event {
+        state.delivery_notify.notify_one();
     }
     StatusCode::OK.into_response()
 }
@@ -520,8 +527,11 @@ async fn enqueue_polled_event(
             .execute(&mut *tx).await.map_err(|e| e.to_string())?;
         info!(broadcaster_id, stream_id, started_at, "Queued live-start event from Kick API reconciliation");
     }
-    tx.commit().await.map_err(|e| e.to_string())
-}
+    tx.commit().await.map_err(|e| e.to_string())?;
+    if inserted {
+        state.delivery_notify.notify_one();
+    }
+    Ok(())
 
 #[derive(Clone)]
 struct CachedToken {
@@ -669,7 +679,12 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
 async fn delivery_worker(state: AppState) {
     loop {
         match claim_deliveries(&state.pool).await {
-            Ok(items) if items.is_empty() => tokio::time::sleep(Duration::from_millis(250)).await,
+            Ok(items) if items.is_empty() => {
+                tokio::select! {
+                    _ = state.delivery_notify.notified() => {},
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {},
+                }
+            },
             Ok(items) => {
                 let mut tasks = tokio::task::JoinSet::new();
                 for item in items {
