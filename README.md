@@ -1,4 +1,6 @@
-# VoxyKick
+# VoxyKick 1.0.0-rc.1
+
+Release candidate 1. This candidate is not production-validated until a real Kick live-start event has been observed end-to-end.
 
 Kick LIVE-start event gateway.
 
