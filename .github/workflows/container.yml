@@ -114,6 +114,9 @@ jobs:
           SUBSCRIPTION_COLUMN=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
             psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'kick_subscriptions' AND column_name = 'last_seen_at'" | tr -d '[:space:]')
           test "$SUBSCRIPTION_COLUMN" = "1"
+          WEBHOOK_OBSERVATION_COLUMN=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
+            psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'kick_subscriptions' AND column_name = 'last_webhook_at'" | tr -d '[:space:]')
+          test "$WEBHOOK_OBSERVATION_COLUMN" = "1"
           MAX_CONNECTIONS=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
             psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SHOW max_connections" | tr -d '[:space:]')
           test "$MAX_CONNECTIONS" = "20"
