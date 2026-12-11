@@ -421,6 +421,10 @@ async fn poll_active_streams(state: &AppState) -> Result<(), String> {
             .bearer_auth(&token)
             .query(&params)
             .send().await.map_err(|e| format!("Kick livestream poll failed: {e}"))?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            *state.token_cache.lock().await = None;
+            return Err("Kick rejected the cached App Access Token while polling livestreams".into());
+        }
         if !response.status().is_success() {
             return Err(format!("Kick livestream poll returned {}", response.status()));
         }
