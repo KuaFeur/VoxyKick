@@ -40,7 +40,7 @@ jobs:
         with:
           images: ghcr.io/kuafeur/voxykick
           tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')) }}
             type=semver,pattern={{version}}
             type=sha
       - name: Build (and publish outside pull requests)
