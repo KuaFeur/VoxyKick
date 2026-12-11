@@ -653,9 +653,9 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
     // Kick's subscription listing can lag immediately after a successful create.
     // Remember recently confirmed creates locally to avoid duplicate POSTs during
     // that consistency window; stale records are still repaired by reconciliation.
-    let recently_registered: std::collections::HashSet<i64> = sqlx::query_scalar(
+    let recently_registered: std::collections::HashSet<i64> = sqlx::query_scalar::<_, i64>(
         "SELECT broadcaster_user_id FROM kick_subscriptions WHERE registered_at > NOW() - INTERVAL '24 hours'"
-    ).fetch_all(&state.pool).await.map_err(|e| e.to_string())?;
+    ).fetch_all(&state.pool).await.map_err(|e| e.to_string())?.into_iter().collect();
 
     for subscription in subscriptions {
         let is_target_event = subscription.get("event").and_then(Value::as_str) == Some("livestream.status.updated")
