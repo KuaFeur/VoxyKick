@@ -166,6 +166,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     tokio::spawn(delivery_worker(state.clone()));
+    tokio::spawn(retention_worker(state.pool.clone()));
     if !state.broadcaster_ids.is_empty() {
         tokio::spawn(subscription_worker(state.clone()));
         tokio::spawn(polling_worker(state.clone()));
@@ -724,6 +725,21 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
         Err("one or more Kick live-start subscriptions remain unregistered".into())
     } else {
         Ok(())
+    }
+}
+
+async fn retention_worker(pool: PgPool) {
+    loop {
+        match sqlx::query(
+            "DELETE FROM webhook_inbox WHERE received_at < NOW() - INTERVAL '30 days' AND NOT EXISTS (SELECT 1 FROM deliveries WHERE deliveries.message_id = webhook_inbox.message_id AND deliveries.delivered_at IS NULL)"
+        ).execute(&pool).await {
+            Ok(result) if result.rows_affected() > 0 => {
+                info!(deleted = result.rows_affected(), "Pruned webhook inbox records older than 30 days");
+            }
+            Ok(_) => {}
+            Err(err) => warn!(error = %err, "Webhook inbox retention cleanup failed"),
+        }
+        tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
     }
 }
 
