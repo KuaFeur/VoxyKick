@@ -14,12 +14,13 @@ First release candidate of VoxyKick.
 - PostgreSQL 19 persistence, inbox idempotency, canonical event IDs and durable delivery outbox.
 - Concurrent outbound webhook delivery with jittered exponential retries.
 - 30-day webhook inbox retention while preserving pending deliveries.
-- Low-memory PostgreSQL 19 profile, bounded DB acquisition and dependency-layer Docker build caching.
+- Low-memory PostgreSQL 19 profile, bounded DB acquisition, dependency-layer Docker build caching and container process supervision.
+- ARM64 cross-build validation on pull requests in addition to the AMD64 runtime smoke test.
 - Pelican Egg, Docker image, health endpoint and container smoke tests.
 
 ### Reliability and validation
 - Regression coverage for RSA signature verification and payload tampering.
-- PostgreSQL integration coverage for batched state persistence.
+- PostgreSQL integration coverage for batched state persistence and signed-webhook subscription observation.
 - End-to-end test for signed webhook ingestion, durable outbox creation, actual outbound HTTP delivery, duplicate webhook handling and webhook/API deduplication.
 - CI checks for formatting, compilation, tests, Clippy and PostgreSQL 19.
 - Docker build and container smoke test passing.
