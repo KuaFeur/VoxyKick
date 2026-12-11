@@ -4,9 +4,9 @@ ARG TARGETARCH
 WORKDIR /build
 
 COPY Cargo.toml ./
-COPY migrations ./migrations
 
-# Compile dependencies in a cacheable layer; source changes only rebuild VoxyKick.
+# Compile dependencies in a cacheable layer; application and migration changes
+# only rebuild the VoxyKick crate.
 RUN mkdir -p src && printf 'fn main() {}\n' > src/main.rs
 RUN if [ "$TARGETARCH" = "arm64" ]; then \
       apt-get update \
@@ -22,7 +22,9 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then \
     fi
 
 COPY src ./src
-RUN if [ "$TARGETARCH" = "arm64" ]; then \
+COPY migrations ./migrations
+# COPY preserves source timestamps; force Cargo to rebuild after the dummy main.
+RUN touch src/main.rs && if [ "$TARGETARCH" = "arm64" ]; then \
       CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
       AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
