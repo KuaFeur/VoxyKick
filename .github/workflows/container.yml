@@ -105,4 +105,10 @@ jobs:
           SUBSCRIPTION_COLUMN=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
             psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'kick_subscriptions' AND column_name = 'last_seen_at'" | tr -d '[:space:]')
           test "$SUBSCRIPTION_COLUMN" = "1"
-          echo "VoxyKick container, health endpoint, webhook challenge, migrations, retention index, subscription reconciliation schema and embedded PostgreSQL 19 smoke test passed."
+          MAX_CONNECTIONS=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
+            psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SHOW max_connections" | tr -d '[:space:]')
+          test "$MAX_CONNECTIONS" = "20"
+          SHARED_BUFFERS=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
+            psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SHOW shared_buffers" | tr -d '[:space:]')
+          test "$SHARED_BUFFERS" = "64MB"
+          echo "VoxyKick container, health endpoint, webhook challenge, migrations, retention index, subscription schema, tuned PostgreSQL 19 settings and smoke test passed."
