@@ -12,8 +12,13 @@ chmod 700 "$PGDATA"
 
 docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1 &
 PG_PID=$!
+APP_PID=""
 
 shutdown() {
+  if [[ -n "$APP_PID" ]]; then
+    kill -TERM "$APP_PID" 2>/dev/null || true
+    wait "$APP_PID" 2>/dev/null || true
+  fi
   gosu postgres pg_ctl -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
   wait "$PG_PID" 2>/dev/null || true
 }
@@ -27,4 +32,6 @@ until pg_isready -h 127.0.0.1 -p 5432 -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/de
   sleep 1
 done
 
-exec gosu postgres /usr/local/bin/voxykick
+gosu postgres /usr/local/bin/voxykick &
+APP_PID=$!
+wait "$APP_PID"
