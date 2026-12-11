@@ -1022,12 +1022,21 @@ mod tests {
             delivery_notify: Arc::new(Notify::new()),
         };
 
+        sqlx::query(
+            "INSERT INTO kick_subscriptions (broadcaster_user_id, subscription_id, last_seen_at) VALUES ($1,'test-subscription',NULL) ON CONFLICT (broadcaster_user_id) DO UPDATE SET subscription_id=EXCLUDED.subscription_id, last_seen_at=NULL"
+        ).bind(broadcaster_id).execute(&pool).await.unwrap();
+
         let first = kick_webhook(
             State(state.clone()),
             headers.clone(),
             Bytes::from(body.clone())
         ).await;
         assert_eq!(first.status(), StatusCode::OK);
+
+        let subscription_observed: bool = sqlx::query_scalar(
+            "SELECT last_seen_at IS NOT NULL FROM kick_subscriptions WHERE broadcaster_user_id=$1"
+        ).bind(broadcaster_id).fetch_one(&pool).await.unwrap();
+        assert!(subscription_observed);
 
         let event_id = canonical_live_event_id(broadcaster_id, Some(&started_at), &message_id);
         let delivery_count: i64 = sqlx::query_scalar(
@@ -1102,6 +1111,8 @@ mod tests {
         sqlx::query("DELETE FROM webhook_inbox WHERE message_id = ANY($1)")
             .bind(vec![message_id, event_id, retry_id]).execute(&pool).await.unwrap();
         sqlx::query("DELETE FROM live_state WHERE broadcaster_user_id=$1")
+            .bind(broadcaster_id).execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM kick_subscriptions WHERE broadcaster_user_id=$1")
             .bind(broadcaster_id).execute(&pool).await.unwrap();
         pool.close().await;
     }
