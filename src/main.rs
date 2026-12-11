@@ -351,7 +351,7 @@ async fn refresh_public_key(state: &AppState) -> Result<RsaPublicKey, String> {
 fn canonical_live_event_id(broadcaster_id: i64, started_at: Option<&str>, fallback: &str) -> String {
     let canonical_time = started_at
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.to_utc().to_rfc3339_opts(SecondsFormat::Nanos, true));
+        .map(|value| value.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Nanos, true));
     match canonical_time {
         Some(value) => format!("live-start:{broadcaster_id}:{value}"),
         None => format!("live-start:{broadcaster_id}:{fallback}"),
