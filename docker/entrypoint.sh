@@ -10,7 +10,14 @@ mkdir -p "$PGDATA"
 chown postgres:postgres "$PGDATA"
 chmod 700 "$PGDATA"
 
-docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1 &
+docker-entrypoint.sh postgres \
+  -c listen_addresses=127.0.0.1 \
+  -c max_connections=20 \
+  -c shared_buffers=64MB \
+  -c effective_cache_size=256MB \
+  -c work_mem=4MB \
+  -c maintenance_work_mem=32MB \
+  -c max_wal_size=256MB &
 PG_PID=$!
 APP_PID=""
 
