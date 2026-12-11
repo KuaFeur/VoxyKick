@@ -9,7 +9,7 @@ VoxyKick detects **only the start of a Kick livestream** and forwards a normaliz
 ## Runtime
 
 - Rust, Tokio and Axum.
-- Embedded PostgreSQL **19**; no Redis dependency.
+- Embedded PostgreSQL **19**, tuned for a low-memory single-service container (64 MB shared buffers, 20 connections); no Redis dependency.
 - Official Kick webhook receiver at `POST /webhooks/kick`.
 - Kick App Access Tokens are obtained through the client-credentials flow and refreshed automatically.
 - The service registers and reconciles `livestream.status.updated` webhook subscriptions for configured broadcaster IDs, tracking locally confirmed registrations to avoid duplicate creates during Kick listing delays.
@@ -19,6 +19,7 @@ VoxyKick detects **only the start of a Kick livestream** and forwards a normaliz
 - Live-start notifications are written to a PostgreSQL outbox before acknowledgement.
 - Webhook inbox history is pruned after 30 days; undelivered outbox records are retained until delivery succeeds.
 - Outbound delivery retries use jittered exponential backoff and survive process restarts; up to 10 queued notifications are delivered concurrently.
+- Database connection acquisition is bounded to five seconds; Docker dependency layers are cached separately from application source.
 - Health endpoint: `GET /health`.
 
 The webhook is the low-latency path. The official Kick API is also polled every 30 seconds as a recovery path for missed webhook events (up to 100 broadcaster IDs per request). Webhook and polling detections share a canonical broadcaster/start-time event key to suppress duplicates. Public-key refreshes are serialized and forced refreshes are rate-limited to avoid outbound amplification on invalid signatures. No end-to-end latency guarantee is made before real Kick events have been measured.
