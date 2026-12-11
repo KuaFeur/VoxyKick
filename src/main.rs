@@ -654,7 +654,7 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
     // Remember recently confirmed creates locally to avoid duplicate POSTs during
     // that consistency window; stale records are still repaired by reconciliation.
     let recently_registered: std::collections::HashSet<i64> = sqlx::query_scalar::<_, i64>(
-        "SELECT broadcaster_user_id FROM kick_subscriptions WHERE registered_at > NOW() - INTERVAL '24 hours'"
+        "SELECT broadcaster_user_id FROM kick_subscriptions WHERE last_seen_at IS NULL AND registered_at > NOW() - INTERVAL '24 hours'"
     ).fetch_all(&state.pool).await.map_err(|e| e.to_string())?.into_iter().collect();
 
     for subscription in subscriptions {
@@ -676,7 +676,7 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
     for broadcaster_id in &state.broadcaster_ids {
         if let Some(subscription_id) = existing.get(broadcaster_id) {
             sqlx::query(
-                "INSERT INTO kick_subscriptions (broadcaster_user_id, subscription_id) VALUES ($1,$2) ON CONFLICT (broadcaster_user_id) DO UPDATE SET subscription_id=EXCLUDED.subscription_id, registered_at=NOW()"
+                "INSERT INTO kick_subscriptions (broadcaster_user_id, subscription_id, last_seen_at) VALUES ($1,$2,NOW()) ON CONFLICT (broadcaster_user_id) DO UPDATE SET subscription_id=EXCLUDED.subscription_id, last_seen_at=NOW()"
             ).bind(broadcaster_id).bind(subscription_id)
                 .execute(&state.pool).await.map_err(|e| e.to_string())?;
             continue;
@@ -721,7 +721,7 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
         };
 
         sqlx::query(
-            "INSERT INTO kick_subscriptions (broadcaster_user_id, subscription_id) VALUES ($1,$2) ON CONFLICT (broadcaster_user_id) DO UPDATE SET subscription_id=EXCLUDED.subscription_id, registered_at=NOW()"
+            "INSERT INTO kick_subscriptions (broadcaster_user_id, subscription_id, last_seen_at) VALUES ($1,$2,NULL) ON CONFLICT (broadcaster_user_id) DO UPDATE SET subscription_id=EXCLUDED.subscription_id, registered_at=NOW(), last_seen_at=NULL"
         ).bind(broadcaster_id).bind(subscription_id)
             .execute(&state.pool).await.map_err(|e| e.to_string())?;
 
