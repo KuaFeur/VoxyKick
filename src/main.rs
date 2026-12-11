@@ -532,12 +532,11 @@ struct AppTokenResponse {
 }
 
 async fn app_access_token(state: &AppState) -> Result<String, String> {
-    {
-        let cached = state.token_cache.lock().await;
-        if let Some(token) = cached.as_ref() {
-            if token.expires_at > Instant::now() + Duration::from_secs(30) {
-                return Ok(token.access_token.clone());
-            }
+    // Hold the mutex through refresh so concurrent poll/subscription workers share one token request.
+    let mut cached = state.token_cache.lock().await;
+    if let Some(token) = cached.as_ref() {
+        if token.expires_at > Instant::now() + Duration::from_secs(30) {
+            return Ok(token.access_token.clone());
         }
     }
 
@@ -554,7 +553,7 @@ async fn app_access_token(state: &AppState) -> Result<String, String> {
     }
     let token: AppTokenResponse = response.json().await.map_err(|e| format!("invalid Kick OAuth response: {e}"))?;
     let expires_in = token.expires_in.saturating_sub(30).max(1);
-    *state.token_cache.lock().await = Some(CachedToken {
+    *cached = Some(CachedToken {
         access_token: token.access_token.clone(),
         expires_at: Instant::now() + Duration::from_secs(expires_in),
     });
@@ -562,11 +561,19 @@ async fn app_access_token(state: &AppState) -> Result<String, String> {
 }
 
 async fn subscription_worker(state: AppState) {
+    let mut retry_seconds = 15_u64;
     loop {
-        if let Err(err) = sync_subscriptions(&state).await {
-            warn!(error = %err, "Kick subscription synchronization failed");
+        match sync_subscriptions(&state).await {
+            Ok(()) => {
+                retry_seconds = 15;
+                tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+            }
+            Err(err) => {
+                warn!(error = %err, retry_seconds, "Kick subscription synchronization failed");
+                tokio::time::sleep(Duration::from_secs(retry_seconds)).await;
+                retry_seconds = (retry_seconds * 2).min(300);
+            }
         }
-        tokio::time::sleep(Duration::from_secs(15 * 60)).await;
     }
 }
 
