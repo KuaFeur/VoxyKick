@@ -367,21 +367,36 @@ async fn verify_kick_signature(
             }
         }
     };
+    if verify_signature_with_key(&key, message_id, timestamp, body, &signature).is_ok() {
+        return Ok(());
+    }
+
+    // Kick can rotate its signing key at any time; refresh once before rejecting.
+    let refreshed_key = refresh_public_key(state).await?;
+    verify_signature_with_key(&refreshed_key, message_id, timestamp, body, &signature)
+        .map_err(|_| "signature mismatch after public-key refresh".to_string())
+}
+
+fn verify_signature_with_key(
+    key: &RsaPublicKey,
+    message_id: &str,
+    timestamp: &str,
+    body: &[u8],
+    signature_b64: &str,
+) -> Result<(), String> {
+    let signature_bytes = STANDARD.decode(signature_b64)
+        .map_err(|e| format!("invalid base64 signature: {e}"))?;
+    let signature = Signature::try_from(signature_bytes.as_slice())
+        .map_err(|e| format!("invalid signature: {e}"))?;
     let mut signed = Vec::with_capacity(message_id.len() + timestamp.len() + body.len() + 2);
     signed.extend_from_slice(message_id.as_bytes());
     signed.push(b'.');
     signed.extend_from_slice(timestamp.as_bytes());
     signed.push(b'.');
     signed.extend_from_slice(body);
-    if VerifyingKey::<Sha256>::new(key).verify(&signed, &signature).is_ok() {
-        return Ok(());
-    }
-
-    // Kick can rotate its signing key at any time; refresh once before rejecting.
-    let refreshed_key = refresh_public_key(state).await?;
-    VerifyingKey::<Sha256>::new(refreshed_key)
+    VerifyingKey::<Sha256>::new(key.clone())
         .verify(&signed, &signature)
-        .map_err(|_| "signature mismatch after public-key refresh".to_string())
+        .map_err(|_| "signature mismatch".to_string())
 }
 
 async fn refresh_public_key(state: &AppState) -> Result<RsaPublicKey, String> {
@@ -767,6 +782,31 @@ async fn retry_delivery(pool: &PgPool, id: i64, attempts: i32, reason: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kick_rsa_signature_accepts_original_payload_and_rejects_tampering() {
+        use rsa::{pkcs1v15::SigningKey, pkcs8::DecodePrivateKey, RsaPrivateKey};
+        use signature::Signer;
+
+        let private = RsaPrivateKey::from_pkcs8_pem(
+            include_str!("../tests/fixtures/test-private.pem")
+        ).unwrap();
+        let public = RsaPublicKey::from(&private);
+        let message_id = "01JTESTMESSAGEID000000000000";
+        let timestamp = "2026-12-11T12:00:00Z";
+        let body = br#"{"is_live":true}"#;
+        let mut signed = Vec::new();
+        signed.extend_from_slice(message_id.as_bytes());
+        signed.push(b'.');
+        signed.extend_from_slice(timestamp.as_bytes());
+        signed.push(b'.');
+        signed.extend_from_slice(body);
+        let signature = SigningKey::<Sha256>::new(private).sign(&signed);
+        let encoded = STANDARD.encode(signature.to_bytes());
+
+        assert!(verify_signature_with_key(&public, message_id, timestamp, body, &encoded).is_ok());
+        assert!(verify_signature_with_key(&public, message_id, timestamp, br#"{"is_live":false}"#, &encoded).is_err());
+    }
 
     #[test]
     fn timestamp_rejects_invalid_values() {
