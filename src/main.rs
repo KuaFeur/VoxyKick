@@ -626,6 +626,7 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
         }
     }
 
+    let mut incomplete = false;
     for broadcaster_id in &state.broadcaster_ids {
         if let Some(subscription_id) = existing.get(broadcaster_id) {
             sqlx::query(
@@ -653,16 +654,19 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
             warn!(broadcaster_id, %status, %body, "Kick refused live-start subscription");
+            incomplete = true;
             continue;
         }
 
         let result: Value = response.json().await.map_err(|e| format!("invalid subscription response for {broadcaster_id}: {e}"))?;
         if let Some(api_error) = result.pointer("/data/0/error").and_then(Value::as_str).filter(|value| !value.is_empty()) {
             warn!(broadcaster_id, %api_error, "Kick did not create the live-start subscription");
+            incomplete = true;
             continue;
         }
         let Some(subscription_id) = result.pointer("/data/0/subscription_id").and_then(Value::as_str).filter(|value| !value.is_empty()) else {
             warn!(broadcaster_id, response = %result, "Kick response did not confirm a subscription ID");
+            incomplete = true;
             continue;
         };
 
@@ -673,7 +677,11 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
 
         info!(broadcaster_id, subscription_id, "Kick live-start subscription registered");
     }
-    Ok(())
+    if incomplete {
+        Err("one or more Kick live-start subscriptions remain unregistered".into())
+    } else {
+        Ok(())
+    }
 }
 
 async fn delivery_worker(state: AppState) {
