@@ -303,8 +303,10 @@ async fn refresh_public_key(state: &AppState) -> Result<RsaPublicKey, String> {
     if !response.status().is_success() {
         return Err(format!("Kick public-key endpoint returned {}", response.status()));
     }
-    let pem = response.text().await.map_err(|e| e.to_string())?;
-    let key = RsaPublicKey::from_public_key_pem(&pem).map_err(|e| format!("could not parse Kick public key: {e}"))?;
+    let value: Value = response.json().await.map_err(|e| format!("invalid Kick public-key response: {e}"))?;
+    let pem = value.pointer("/data/public_key").and_then(Value::as_str)
+        .ok_or_else(|| "Kick public-key response did not contain data.public_key".to_string())?;
+    let key = RsaPublicKey::from_public_key_pem(pem).map_err(|e| format!("could not parse Kick public key: {e}"))?;
     *state.public_key.write().await = Some((key.clone(), Instant::now()));
     Ok(key)
 }
