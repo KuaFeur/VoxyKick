@@ -12,13 +12,13 @@ VoxyKick detects **only the start of a Kick livestream** and forwards a normaliz
 - Embedded PostgreSQL **19**, tuned for a low-memory single-service container (64 MB shared buffers, 20 connections); no Redis dependency.
 - Official Kick webhook receiver at `POST /webhooks/kick`.
 - Kick App Access Tokens are obtained through the client-credentials flow and refreshed automatically.
-- The service registers and reconciles `livestream.status.updated` webhook subscriptions for configured broadcaster IDs, tracking locally confirmed registrations to avoid duplicate creates during Kick listing delays.
+- The service registers and reconciles `livestream.status.updated` webhook subscriptions for configured broadcaster IDs. Locally confirmed registrations remain recorded until observed in Kick's listing or through a signed delivery, preventing duplicate subscription creation when Kick accepts a POST but omits that subscription from subsequent GET listings.
 - Kick's published RSA public key is fetched dynamically, cached for six hours and refreshed once after a signature mismatch; it is never hard-coded.
 - Signature verification uses the exact message ID, timestamp and raw request body.
 - Stale webhook timestamps are rejected and message IDs are persisted for idempotency.
 - Live-start notifications are written to a PostgreSQL outbox before acknowledgement.
 - Webhook inbox history is pruned after 30 days; undelivered outbox records are retained until delivery succeeds.
-- Outbound delivery retries use jittered exponential backoff and survive process restarts; up to 10 queued notifications are delivered concurrently.
+- Outbound delivery retries use jittered exponential backoff and survive process restarts; up to 10 notifications remain concurrently in flight, with new queue entries filling freed slots immediately rather than waiting for an entire batch.
 - Database connection acquisition is bounded to five seconds; Docker dependency layers are cached separately from application source.
 - Health endpoint: `GET /health`.
 
