@@ -431,7 +431,7 @@ async fn poll_active_streams(state: &AppState) -> Result<(), String> {
                 let started_at = stream.get("started_at").and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
                     .ok_or_else(|| format!("Kick livestream response omitted started_at for broadcaster {broadcaster_id}"))?;
-                let was_live = previous.as_ref().map(|(is_live, _)| *is_live).unwrap_or(false);
+                let was_live = previous.as_ref().map(|(is_live, _, _)| *is_live).unwrap_or(false);
                 let changed_stream = previous.as_ref()
                     .is_some_and(|(_, previous_id, previous_started_at)| {
                         previous_id.as_deref().is_some_and(|previous_id| previous_id != stream_id)
