@@ -99,4 +99,7 @@ jobs:
           TABLES=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
             psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('webhook_inbox','deliveries','kick_subscriptions','live_state')" | tr -d '[:space:]')
           test "$TABLES" = "4"
-          echo "VoxyKick container, health endpoint, webhook challenge, migrations and embedded PostgreSQL 19 smoke test passed."
+          RETENTION_INDEX=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
+            psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SELECT count(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'webhook_inbox_received_at_idx'" | tr -d '[:space:]')
+          test "$RETENTION_INDEX" = "1"
+          echo "VoxyKick container, health endpoint, webhook challenge, migrations, retention index and embedded PostgreSQL 19 smoke test passed."
