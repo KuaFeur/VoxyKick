@@ -15,7 +15,7 @@ VoxyKick detects **only the start of a Kick livestream** and forwards a normaliz
 - Signature verification uses the exact message ID, timestamp and raw request body.
 - Stale webhook timestamps are rejected and message IDs are persisted for idempotency.
 - Live-start notifications are written to a PostgreSQL outbox before acknowledgement.
-- Outbound delivery retries use exponential backoff and survive process restarts.
+- Outbound delivery retries use exponential backoff and survive process restarts; up to 10 queued notifications are delivered concurrently.
 - Health endpoint: `GET /health`.
 
 The webhook is the low-latency path. The official Kick API is also polled every 30 seconds as a recovery path for missed webhook events (up to 100 broadcaster IDs per request). Webhook and polling detections share a canonical broadcaster/start-time event key to suppress duplicates. No end-to-end latency guarantee is made before real Kick events have been measured.
@@ -41,7 +41,7 @@ Enable webhooks in the Kick Developer application and configure its webhook URL 
 
 `https://YOUR_PUBLIC_HOST/webhooks/kick` (the `PUBLIC_URL` value plus `/webhooks/kick`).
 
-The URL must be publicly reachable over HTTPS. Keep the PostgreSQL data directory persistent and do not expose port 5432.
+Both `PUBLIC_URL` and `TARGET_WEBHOOK_URL` must use HTTPS and must not contain embedded credentials. Keep the PostgreSQL data directory persistent and do not expose port 5432.
 
 ## Outbound event
 
