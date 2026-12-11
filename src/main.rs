@@ -102,6 +102,7 @@ struct AppState {
     public_url: String,
     token_cache: Arc<Mutex<Option<CachedToken>>>,
     public_key: Arc<RwLock<Option<(RsaPublicKey, Instant)>>>,
+    public_key_refresh: Arc<Mutex<()>>,
     delivery_notify: Arc<Notify>,
 }
 
@@ -160,6 +161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         public_url: config.public_url,
         token_cache: Arc::new(Mutex::new(None)),
         public_key: Arc::new(RwLock::new(None)),
+        public_key_refresh: Arc::new(Mutex::new(())),
         delivery_notify: Arc::new(Notify::new()),
     };
 
@@ -361,7 +363,7 @@ async fn verify_kick_signature(
             Some((key, fetched_at)) if fetched_at.elapsed() < Duration::from_secs(6 * 60 * 60) => key.clone(),
             _ => {
                 drop(cached);
-                refresh_public_key(state).await?
+                refresh_public_key(state, false).await?
             }
         }
     };
@@ -370,7 +372,7 @@ async fn verify_kick_signature(
     }
 
     // Kick can rotate its signing key at any time; refresh once before rejecting.
-    let refreshed_key = refresh_public_key(state).await?;
+    let refreshed_key = refresh_public_key(state, true).await?;
     verify_signature_with_key(&refreshed_key, message_id, timestamp, body, signature_b64)
         .map_err(|_| "signature mismatch after public-key refresh".to_string())
 }
@@ -397,7 +399,19 @@ fn verify_signature_with_key(
         .map_err(|_| "signature mismatch".to_string())
 }
 
-async fn refresh_public_key(state: &AppState) -> Result<RsaPublicKey, String> {
+async fn refresh_public_key(state: &AppState, force: bool) -> Result<RsaPublicKey, String> {
+    // Serialize refreshes and rate-limit forced refreshes so invalid requests cannot
+    // turn signature failures into an outbound request for every webhook.
+    let _refresh_guard = state.public_key_refresh.lock().await;
+    {
+        let cached = state.public_key.read().await;
+        if let Some((key, fetched_at)) = cached.as_ref() {
+            let max_age = if force { Duration::from_secs(30) } else { Duration::from_secs(6 * 60 * 60) };
+            if fetched_at.elapsed() < max_age {
+                return Ok(key.clone());
+            }
+        }
+    }
     let response = state.client.get(KICK_PUBLIC_KEY_URL).send().await.map_err(|e| e.to_string())?;
     if !response.status().is_success() {
         return Err(format!("Kick public-key endpoint returned {}", response.status()));
@@ -629,6 +643,13 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
         .ok_or_else(|| "Kick subscription listing did not contain a data array".to_string())?;
 
     let mut existing = std::collections::HashMap::<i64, String>::new();
+    // Kick's subscription listing can lag immediately after a successful create.
+    // Remember recently confirmed creates locally to avoid duplicate POSTs during
+    // that consistency window; stale records are still repaired by reconciliation.
+    let recently_registered: std::collections::HashSet<i64> = sqlx::query_scalar(
+        "SELECT broadcaster_user_id FROM kick_subscriptions WHERE registered_at > NOW() - INTERVAL '24 hours'"
+    ).fetch_all(&state.pool).await.map_err(|e| e.to_string())?;
+
     for subscription in subscriptions {
         let is_target_event = subscription.get("event").and_then(Value::as_str) == Some("livestream.status.updated")
             && subscription.get("version").and_then(Value::as_i64) == Some(1)
@@ -651,6 +672,10 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
                 "INSERT INTO kick_subscriptions (broadcaster_user_id, subscription_id) VALUES ($1,$2) ON CONFLICT (broadcaster_user_id) DO UPDATE SET subscription_id=EXCLUDED.subscription_id, registered_at=NOW()"
             ).bind(broadcaster_id).bind(subscription_id)
                 .execute(&state.pool).await.map_err(|e| e.to_string())?;
+            continue;
+        }
+        if recently_registered.contains(broadcaster_id) {
+            info!(broadcaster_id, "Kick subscription was recently confirmed; waiting for listing consistency");
             continue;
         }
 
