@@ -4,9 +4,10 @@ ARG TARGETARCH
 WORKDIR /build
 
 COPY Cargo.toml ./
-COPY src ./src
 COPY migrations ./migrations
 
+# Compile dependencies in a cacheable layer; source changes only rebuild VoxyKick.
+RUN mkdir -p src && printf 'fn main() {}\n' > src/main.rs
 RUN if [ "$TARGETARCH" = "arm64" ]; then \
       apt-get update \
       && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
@@ -15,7 +16,17 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then \
       && CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
          AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-         cargo build --release --target aarch64-unknown-linux-gnu \
+         cargo build --release --target aarch64-unknown-linux-gnu; \
+    else \
+      cargo build --release; \
+    fi
+
+COPY src ./src
+RUN if [ "$TARGETARCH" = "arm64" ]; then \
+      CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+      AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+      cargo build --release --target aarch64-unknown-linux-gnu \
       && cp target/aarch64-unknown-linux-gnu/release/voxykick /build/voxykick; \
     else \
       cargo build --release \
