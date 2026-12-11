@@ -9,6 +9,8 @@ VoxyKick detects **only the start of a Kick livestream** and forwards a normaliz
 - Rust, Tokio and Axum.
 - Embedded PostgreSQL **19**; no Redis dependency.
 - Official Kick webhook receiver at `POST /webhooks/kick`.
+- Kick App Access Tokens are obtained through the client-credentials flow and refreshed automatically.
+- The service registers `livestream.status.updated` webhook subscriptions for the configured broadcaster IDs.
 - Kick's published RSA public key is fetched dynamically and cached for six hours; it is never hard-coded.
 - Signature verification uses the exact message ID, timestamp and raw request body.
 - Stale webhook timestamps are rejected and message IDs are persisted for idempotency.
@@ -26,13 +28,17 @@ The webhook is the low-latency path. A separate API reconciliation/polling fallb
 | `POSTGRES_USER` | No | `voxykick` | Internal database user |
 | `POSTGRES_DB` | No | `voxykick` | Internal database name |
 | `PGDATA` | No | `/home/container/data/postgres` | Persistent PostgreSQL data directory |
+| `KICK_CLIENT_ID` | Yes | — | Kick application Client ID |
+| `KICK_CLIENT_SECRET` | Yes | — | Kick application Client Secret |
+| `KICK_BROADCASTER_IDS` | No | empty | Comma-separated numeric Kick broadcaster IDs to subscribe to |
+| `PUBLIC_URL` | Yes | — | Public HTTPS base URL hosting the webhook receiver |
 | `TARGET_WEBHOOK_URL` | Yes | — | HTTPS endpoint receiving normalized live-start events |
 | `PORT` | No | `8080` | HTTP listen port |
 | `RUST_LOG` | No | `info,sqlx=warn` | Log filter |
 
 Configure the Kick application's webhook URL as:
 
-`https://YOUR_PUBLIC_HOST/webhooks/kick`
+`https://YOUR_PUBLIC_HOST/webhooks/kick` (the `PUBLIC_URL` value plus `/webhooks/kick`).
 
 The URL must be publicly reachable over HTTPS. Keep the PostgreSQL data directory persistent and do not expose port 5432.
 
