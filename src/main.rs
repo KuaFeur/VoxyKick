@@ -7,7 +7,7 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use rsa::{
     pkcs1v15::{Signature, VerifyingKey},
     pkcs8::DecodePublicKey,
@@ -126,6 +126,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(delivery_worker(state.clone()));
     if !state.broadcaster_ids.is_empty() {
         tokio::spawn(subscription_worker(state.clone()));
+        tokio::spawn(polling_worker(state.clone()));
     } else {
         warn!("KICK_BROADCASTER_IDS is empty; no Kick event subscriptions will be created");
     }
@@ -222,10 +223,15 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
     if event_type == "livestream.status.updated" {
         match serde_json::from_value::<LiveStatus>(payload.clone()) {
             Ok(live) if live.is_live => {
+                let event_id = canonical_live_event_id(
+                    live.broadcaster.user_id,
+                    live.started_at.as_deref(),
+                    &message_id,
+                );
                 let normalized = json!({
                     "provider": "kick",
                     "event": "live.started",
-                    "event_id": message_id,
+                    "event_id": event_id,
                     "broadcaster": {
                         "id": live.broadcaster.user_id,
                         "username": live.broadcaster.username,
@@ -236,15 +242,40 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
                     "received_at": Utc::now()
                 });
                 if let Err(err) = sqlx::query(
-                    "INSERT INTO deliveries (message_id, target_url, payload) VALUES ($1,$2,$3) ON CONFLICT (message_id) DO NOTHING"
+                    "INSERT INTO live_state (broadcaster_user_id, is_live, started_at) VALUES ($1, TRUE, $2) ON CONFLICT (broadcaster_user_id) DO UPDATE SET is_live=TRUE, started_at=EXCLUDED.started_at, updated_at=NOW()"
                 )
-                .bind(&message_id)
-                .bind(&state.target_url)
-                .bind(normalized)
+                .bind(live.broadcaster.user_id)
+                .bind(live.started_at.as_deref())
                 .execute(&mut *tx)
                 .await {
-                    error!(%message_id, error = %err, "Could not queue live-start notification");
+                    error!(%message_id, error = %err, "Could not update live state");
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                let event_inserted = match sqlx::query(
+                    "INSERT INTO webhook_inbox (message_id, event_type, payload) VALUES ($1,'live.started',$2) ON CONFLICT (message_id) DO NOTHING"
+                )
+                .bind(&event_id)
+                .bind(&normalized)
+                .execute(&mut *tx)
+                .await {
+                    Ok(result) => result.rows_affected() == 1,
+                    Err(err) => {
+                        error!(%message_id, error = %err, "Could not persist normalized live event");
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                };
+                if event_inserted {
+                    if let Err(err) = sqlx::query(
+                        "INSERT INTO deliveries (message_id, target_url, payload) VALUES ($1,$2,$3) ON CONFLICT (message_id) DO NOTHING"
+                    )
+                    .bind(&event_id)
+                    .bind(&state.target_url)
+                    .bind(normalized)
+                    .execute(&mut *tx)
+                    .await {
+                        error!(%message_id, error = %err, "Could not queue live-start notification");
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                 }
             }
             Ok(_) => {}
@@ -309,6 +340,117 @@ async fn refresh_public_key(state: &AppState) -> Result<RsaPublicKey, String> {
     let key = RsaPublicKey::from_public_key_pem(pem).map_err(|e| format!("could not parse Kick public key: {e}"))?;
     *state.public_key.write().await = Some((key.clone(), Instant::now()));
     Ok(key)
+}
+
+fn canonical_live_event_id(broadcaster_id: i64, started_at: Option<&str>, fallback: &str) -> String {
+    let canonical_time = started_at
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.to_utc().to_rfc3339_opts(SecondsFormat::Nanos, true));
+    match canonical_time {
+        Some(value) => format!("live-start:{broadcaster_id}:{value}"),
+        None => format!("live-start:{broadcaster_id}:{fallback}"),
+    }
+}
+
+async fn polling_worker(state: AppState) {
+    loop {
+        if let Err(err) = poll_active_streams(&state).await {
+            warn!(error = %err, "Kick API live-state reconciliation failed");
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+async fn poll_active_streams(state: &AppState) -> Result<(), String> {
+    let token = app_access_token(state).await?;
+    for chunk in state.broadcaster_ids.chunks(100) {
+        let params: Vec<(String, String)> = chunk.iter()
+            .map(|id| ("user_id".to_string(), id.to_string()))
+            .collect();
+        let response = state.client
+            .get("https://api.kick.com/public/v1/users/livestreams")
+            .bearer_auth(&token)
+            .query(&params)
+            .send().await.map_err(|e| format!("Kick livestream poll failed: {e}"))?;
+        if !response.status().is_success() {
+            warn!(status = %response.status(), "Kick livestream poll returned a non-success status");
+            continue;
+        }
+        let response: Value = response.json().await.map_err(|e| format!("invalid Kick livestream response: {e}"))?;
+        let streams = response.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
+
+        for broadcaster_id in chunk {
+            let stream = streams.iter().find(|stream| {
+                stream.pointer("/broadcaster_user/id").and_then(Value::as_i64) == Some(*broadcaster_id)
+            });
+            let previous: Option<(bool, Option<String>)> = sqlx::query_as(
+                "SELECT is_live, live_stream_id FROM live_state WHERE broadcaster_user_id=$1"
+            ).bind(broadcaster_id).fetch_optional(&state.pool).await.map_err(|e| e.to_string())?;
+
+            if let Some(stream) = stream {
+                let stream_id = stream.get("id").and_then(Value::as_str).unwrap_or_default();
+                let started_at = stream.get("started_at").and_then(Value::as_str).unwrap_or_default();
+                let was_live = previous.as_ref().map(|(is_live, _)| *is_live).unwrap_or(false);
+                let changed_stream = previous.as_ref()
+                    .and_then(|(_, previous_id)| previous_id.as_deref())
+                    .is_some_and(|previous_id| previous_id != stream_id);
+
+                if !was_live || changed_stream {
+                    let username = stream.pointer("/broadcaster_user/username").and_then(Value::as_str).unwrap_or_default();
+                    let slug = stream.pointer("/channel/slug").and_then(Value::as_str).unwrap_or_default();
+                    let event_id = canonical_live_event_id(*broadcaster_id, Some(started_at), stream_id);
+                    let normalized = json!({
+                        "provider": "kick",
+                        "event": "live.started",
+                        "event_id": event_id,
+                        "broadcaster": {
+                            "id": broadcaster_id,
+                            "username": username,
+                            "slug": slug
+                        },
+                        "title": stream.get("title").and_then(Value::as_str),
+                        "started_at": started_at,
+                        "detected_by": "api_reconciliation",
+                        "received_at": Utc::now()
+                    });
+                    enqueue_polled_event(state, &event_id, *broadcaster_id, stream_id, started_at, &normalized).await?;
+                }
+
+                sqlx::query(
+                    "INSERT INTO live_state (broadcaster_user_id, is_live, live_stream_id, started_at) VALUES ($1,TRUE,$2,$3) ON CONFLICT (broadcaster_user_id) DO UPDATE SET is_live=TRUE, live_stream_id=EXCLUDED.live_stream_id, started_at=EXCLUDED.started_at, updated_at=NOW()"
+                ).bind(broadcaster_id).bind(stream_id).bind(started_at)
+                    .execute(&state.pool).await.map_err(|e| e.to_string())?;
+            } else {
+                sqlx::query(
+                    "INSERT INTO live_state (broadcaster_user_id, is_live) VALUES ($1,FALSE) ON CONFLICT (broadcaster_user_id) DO UPDATE SET is_live=FALSE, live_stream_id=NULL, started_at=NULL, updated_at=NOW()"
+                ).bind(broadcaster_id).execute(&state.pool).await.map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn enqueue_polled_event(
+    state: &AppState,
+    event_id: &str,
+    broadcaster_id: i64,
+    stream_id: &str,
+    started_at: &str,
+    payload: &Value,
+) -> Result<(), String> {
+    let mut tx = state.pool.begin().await.map_err(|e| e.to_string())?;
+    let inserted = sqlx::query(
+        "INSERT INTO webhook_inbox (message_id, event_type, payload) VALUES ($1,'live.started',$2) ON CONFLICT (message_id) DO NOTHING"
+    ).bind(event_id).bind(payload).execute(&mut *tx).await.map_err(|e| e.to_string())?.rows_affected() == 1;
+
+    if inserted {
+        sqlx::query(
+            "INSERT INTO deliveries (message_id, target_url, payload) VALUES ($1,$2,$3) ON CONFLICT (message_id) DO NOTHING"
+        ).bind(event_id).bind(&state.target_url).bind(payload)
+            .execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        info!(broadcaster_id, stream_id, started_at, "Queued live-start event from Kick API reconciliation");
+    }
+    tx.commit().await.map_err(|e| e.to_string())
 }
 
 #[derive(Clone)]
