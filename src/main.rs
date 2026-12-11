@@ -252,7 +252,7 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
         "INSERT INTO webhook_inbox (message_id, subscription_id, event_type, payload) VALUES ($1,$2,$3,$4) ON CONFLICT (message_id) DO NOTHING"
     )
     .bind(&message_id)
-    .bind(subscription_id)
+    .bind(&subscription_id)
     .bind(&event_type)
     .bind(&payload)
     .execute(&mut *tx)
