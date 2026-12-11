@@ -110,7 +110,7 @@ struct LiveStatus {
     broadcaster: Broadcaster,
     is_live: bool,
     title: Option<String>,
-    started_at: Option<String>,
+    started_at: String,
 }
 
 #[derive(Deserialize)]
@@ -266,7 +266,7 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
             Ok(live) if live.is_live && state.broadcaster_ids.contains(&live.broadcaster.user_id) => {
                 let event_id = canonical_live_event_id(
                     live.broadcaster.user_id,
-                    live.started_at.as_deref(),
+                    Some(&live.started_at),
                     &message_id,
                 );
                 let normalized = json!({
@@ -286,7 +286,7 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
                     "INSERT INTO live_state (broadcaster_user_id, is_live, started_at) VALUES ($1, TRUE, $2) ON CONFLICT (broadcaster_user_id) DO UPDATE SET is_live=TRUE, started_at=COALESCE(EXCLUDED.started_at, live_state.started_at), updated_at=NOW()"
                 )
                 .bind(live.broadcaster.user_id)
-                .bind(live.started_at.as_deref())
+                .bind(Some(live.started_at.as_str()))
                 .execute(&mut *tx)
                 .await {
                     error!(%message_id, error = %err, "Could not update live state");
@@ -772,7 +772,8 @@ mod tests {
     fn live_start_payload_requires_true() {
         let live: LiveStatus = serde_json::from_value(json!({
             "broadcaster":{"user_id":42,"username":"streamer","channel_slug":"streamer"},
-            "is_live":true
+            "is_live":true,
+            "started_at":"2026-12-11T11:00:00Z"
         })).unwrap();
         assert!(live.is_live);
     }
