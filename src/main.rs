@@ -979,10 +979,9 @@ mod tests {
         let target_server = tokio::spawn(async move {
             axum::serve(
                 target_listener,
-                Router::new().route(
-                    "/event",
-                    axum::routing::post(|| async { StatusCode::NO_CONTENT })
-                )
+                Router::new()
+                    .route("/event", axum::routing::post(|| async { StatusCode::NO_CONTENT }))
+                    .route("/fail", axum::routing::post(|| async { StatusCode::SERVICE_UNAVAILABLE }))
             ).await.unwrap();
         });
 
@@ -1014,21 +1013,37 @@ mod tests {
         ).bind(&event_id).fetch_one(&pool).await.unwrap();
         assert_eq!(delivery_count, 1);
 
-        let (delivery_id, delivery_message_id, delivery_target_url, delivery_payload, attempts) =
-            sqlx::query_as::<_, (i64, String, String, Value, i32)>(
-                "UPDATE deliveries SET attempts=attempts+1 WHERE message_id=$1 RETURNING id,message_id,target_url,payload,attempts"
-            ).bind(&event_id).fetch_one(&pool).await.unwrap();
-        deliver_one(&state, Delivery {
-            id: delivery_id,
-            message_id: delivery_message_id,
-            target_url: delivery_target_url,
-            payload: delivery_payload,
-            attempts,
-        }).await;
+        let mut claimed = claim_deliveries(&pool).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        let delivery = claimed.remove(0);
+        assert_eq!(delivery.message_id, event_id);
+        deliver_one(&state, delivery).await;
         let delivered: bool = sqlx::query_scalar(
             "SELECT delivered_at IS NOT NULL FROM deliveries WHERE message_id=$1"
         ).bind(&event_id).fetch_one(&pool).await.unwrap();
         assert!(delivered);
+
+        let retry_id = format!("test-retry-{}", Utc::now().timestamp_nanos_opt().unwrap());
+        let retry_payload = json!({"provider":"kick","event":"live.started","event_id":retry_id});
+        let retry_url = format!("http://{target_address}/fail");
+        sqlx::query(
+            "INSERT INTO webhook_inbox (message_id,event_type,payload) VALUES ($1,'live.started',$2)"
+        ).bind(&retry_id).bind(&retry_payload).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO deliveries (message_id,target_url,payload) VALUES ($1,$2,$3)"
+        ).bind(&retry_id).bind(&retry_url).bind(&retry_payload)
+            .execute(&pool).await.unwrap();
+
+        let mut retry_queue = claim_deliveries(&pool).await.unwrap();
+        assert_eq!(retry_queue.len(), 1);
+        let retry_delivery = retry_queue.remove(0);
+        assert_eq!(retry_delivery.message_id, retry_id);
+        deliver_one(&state, retry_delivery).await;
+
+        let retry_scheduled: bool = sqlx::query_scalar(
+            "SELECT delivered_at IS NULL AND last_error IS NOT NULL AND next_attempt_at > NOW() FROM deliveries WHERE message_id=$1"
+        ).bind(&retry_id).fetch_one(&pool).await.unwrap();
+        assert!(retry_scheduled);
         target_server.abort();
 
         let duplicate = kick_webhook(
@@ -1063,7 +1078,7 @@ mod tests {
         assert!(live_state);
 
         sqlx::query("DELETE FROM webhook_inbox WHERE message_id = ANY($1)")
-            .bind(vec![message_id, event_id]).execute(&pool).await.unwrap();
+            .bind(vec![message_id, event_id, retry_id]).execute(&pool).await.unwrap();
         sqlx::query("DELETE FROM live_state WHERE broadcaster_user_id=$1")
             .bind(broadcaster_id).execute(&pool).await.unwrap();
         pool.close().await;
