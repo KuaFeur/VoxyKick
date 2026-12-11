@@ -22,11 +22,14 @@ PG_PID=$!
 APP_PID=""
 
 shutdown() {
-  if [[ -n "$APP_PID" ]]; then
+  trap - EXIT INT TERM
+  if [[ -n "$APP_PID" ]] && kill -0 "$APP_PID" 2>/dev/null; then
     kill -TERM "$APP_PID" 2>/dev/null || true
-    wait -n "$APP_PID" "$PG_PID" 2>/dev/null || true
   fi
   gosu postgres pg_ctl -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
+  if [[ -n "$APP_PID" ]]; then
+    wait "$APP_PID" 2>/dev/null || true
+  fi
   wait "$PG_PID" 2>/dev/null || true
 }
 trap shutdown EXIT INT TERM
@@ -41,4 +44,21 @@ done
 
 gosu postgres /usr/local/bin/voxykick &
 APP_PID=$!
-wait "$APP_PID"
+
+# Keep the container supervised: an unexpected PostgreSQL exit must not leave
+# a live HTTP process in a permanently degraded container (or vice versa).
+while kill -0 "$APP_PID" 2>/dev/null && kill -0 "$PG_PID" 2>/dev/null; do
+  sleep 1
+done
+
+if ! kill -0 "$APP_PID" 2>/dev/null; then
+  wait "$APP_PID" || status=$?
+  echo "VoxyKick application exited; stopping the container." >&2
+  exit "${status:-1}"
+fi
+
+if ! kill -0 "$PG_PID" 2>/dev/null; then
+  wait "$PG_PID" || status=$?
+  echo "PostgreSQL exited; stopping the container." >&2
+  exit "${status:-1}"
+fi
