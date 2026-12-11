@@ -85,7 +85,7 @@
       "default_value": "",
       "user_viewable": true,
       "user_editable": true,
-      "rules": "required|string|max:8192",
+      "rules": "required|string|max:131072",
       "field_type": "text"
     },
     {
