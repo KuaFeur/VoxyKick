@@ -353,6 +353,7 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     if queued_live_event {
+        info!(%message_id, "Queued live-start notification from signed Kick webhook");
         state.delivery_notify.notify_one();
     }
     StatusCode::OK.into_response()
@@ -818,6 +819,8 @@ async fn delivery_worker(state: AppState) {
 }
 
 async fn deliver_one(state: &AppState, item: Delivery) {
+    let request_started = Instant::now();
+    let queue_ms = Utc::now().signed_duration_since(item.created_at).num_milliseconds().max(0);
     let request = state.client.post(&item.target_url).json(&item.payload)
         .header("X-VoxyKick-Event", "live.started")
         .header("X-VoxyKick-Event-Id", &item.message_id);
@@ -831,10 +834,25 @@ async fn deliver_one(state: &AppState, item: Delivery) {
             if let Err(err) = sqlx::query("UPDATE deliveries SET delivered_at=NOW(), last_error=NULL WHERE id=$1")
                 .bind(item.id).execute(&state.pool).await {
                 error!(delivery_id=item.id, error=%err, "Could not mark delivery complete");
+            } else {
+                info!(
+                    delivery_id = item.id,
+                    event_id = %item.message_id,
+                    queue_ms,
+                    request_ms = request_started.elapsed().as_millis() as u64,
+                    "Delivered live-start notification"
+                );
             }
         }
-        Ok(response) => retry_delivery(&state.pool, item.id, item.attempts, format!("destination returned {}", response.status())).await,
-        Err(err) => retry_delivery(&state.pool, item.id, item.attempts, err.to_string()).await,
+        Ok(response) => {
+            let reason = format!("destination returned {}", response.status());
+            warn!(delivery_id=item.id, event_id=%item.message_id, queue_ms, request_ms=request_started.elapsed().as_millis() as u64, %reason, "Live-start delivery failed; retry scheduled");
+            retry_delivery(&state.pool, item.id, item.attempts, reason).await;
+        }
+        Err(err) => {
+            warn!(delivery_id=item.id, event_id=%item.message_id, queue_ms, request_ms=request_started.elapsed().as_millis() as u64, error=%err, "Live-start delivery failed; retry scheduled");
+            retry_delivery(&state.pool, item.id, item.attempts, err.to_string()).await;
+        }
     }
 }
 
@@ -844,13 +862,14 @@ struct Delivery {
     target_url: String,
     payload: Value,
     attempts: i32,
+    created_at: DateTime<Utc>,
 }
 
 async fn claim_deliveries(pool: &PgPool, limit: i64) -> Result<Vec<Delivery>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, (i64, String, String, Value, i32)>(
-        "WITH selected AS (SELECT id FROM deliveries WHERE delivered_at IS NULL AND next_attempt_at <= NOW() ORDER BY next_attempt_at, created_at LIMIT $1 FOR UPDATE SKIP LOCKED) UPDATE deliveries d SET attempts=d.attempts+1 FROM selected s WHERE d.id=s.id RETURNING d.id,d.message_id,d.target_url,d.payload,d.attempts"
+    let rows = sqlx::query_as::<_, (i64, String, String, Value, i32, DateTime<Utc>)>(
+        "WITH selected AS (SELECT id FROM deliveries WHERE delivered_at IS NULL AND next_attempt_at <= NOW() ORDER BY next_attempt_at, created_at LIMIT $1 FOR UPDATE SKIP LOCKED) UPDATE deliveries d SET attempts=d.attempts+1 FROM selected s WHERE d.id=s.id RETURNING d.id,d.message_id,d.target_url,d.payload,d.attempts,d.created_at"
     ).bind(limit).fetch_all(pool).await?;
-    Ok(rows.into_iter().map(|(id,message_id,target_url,payload,attempts)| Delivery { id,message_id,target_url,payload,attempts }).collect())
+    Ok(rows.into_iter().map(|(id,message_id,target_url,payload,attempts,created_at)| Delivery { id,message_id,target_url,payload,attempts,created_at }).collect())
 }
 
 async fn retry_delivery(pool: &PgPool, id: i64, attempts: i32, reason: String) {
