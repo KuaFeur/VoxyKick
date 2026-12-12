@@ -124,7 +124,7 @@ jobs:
             psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SHOW shared_buffers" | tr -d '[:space:]')
           test "$SHARED_BUFFERS" = "64MB"
           PG_PID=$(docker exec voxykick-smoke head -n 1 /home/container/data/postgres/postmaster.pid)
-          docker exec voxykick-smoke kill -TERM "$PG_PID"
+          docker exec voxykick-smoke gosu postgres pg_ctl -D /home/container/data/postgres -m fast stop
           STOPPED=0
           for attempt in $(seq 1 15); do
             if [ "$(docker inspect -f '{{.State.Running}}' voxykick-smoke 2>/dev/null || true)" != "true" ]; then
