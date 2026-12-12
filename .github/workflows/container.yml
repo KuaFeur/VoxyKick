@@ -1,0 +1,137 @@
+name: Build and publish container
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/kuafeur/voxykick
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')) }}
+            type=semver,pattern={{version}}
+            type=sha
+      - name: Validate ARM64 cross-build on pull requests
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          push: false
+          cache-from: type=gha,scope=voxykick-arm64
+          cache-to: type=gha,scope=voxykick-arm64,mode=max
+      - name: Build (and publish outside pull requests)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+          push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
+          tags: ${{ github.event_name == 'pull_request' && 'voxykick:smoke' || steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test container and PostgreSQL 19
+        if: github.event_name == 'pull_request'
+        run: |
+          set -Eeuo pipefail
+          docker run -d --name voxykick-smoke \
+            -e PORT=8080 \
+            -e POSTGRES_PASSWORD=voxykick-smoke-password-123 \
+            -e KICK_CLIENT_ID=smoke-client-id \
+            -e KICK_CLIENT_SECRET=smoke-client-secret-123456 \
+            -e KICK_BROADCASTER_IDS= \
+            -e PUBLIC_URL=https://example.invalid \
+            -e TARGET_WEBHOOK_URL=https://example.invalid/events \
+            -p 18080:8080 voxykick:smoke
+          cleanup() {
+            docker logs voxykick-smoke 2>/dev/null || true
+            docker rm -f voxykick-smoke 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          READY=0
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:18080/health | grep -q '"database":"ok"'; then
+              READY=1
+              break
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' voxykick-smoke 2>/dev/null || true)" != "true" ]; then
+              echo "VoxyKick container exited before becoming healthy."
+              docker logs voxykick-smoke 2>&1 || true
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$READY" = "1"
+          CHALLENGE=$(curl --fail --silent --show-error -X POST \
+            -H 'Kick-Event-Type: webhook_callback_verification' \
+            -H 'Content-Type: application/json' \
+            --data '{"challenge":"voxykick-smoke-challenge"}' \
+            http://127.0.0.1:18080/webhooks/kick)
+          test "$CHALLENGE" = "voxykick-smoke-challenge"
+          VERSION=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
+            psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SHOW server_version_num" | tr -d '[:space:]')
+          test "$VERSION" -ge 190000
+          test "$VERSION" -lt 200000
+          TABLES=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
+            psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('webhook_inbox','deliveries','kick_subscriptions','live_state')" | tr -d '[:space:]')
+          test "$TABLES" = "4"
+          RETENTION_INDEX=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
+            psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SELECT count(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'webhook_inbox_received_at_idx'" | tr -d '[:space:]')
+          test "$RETENTION_INDEX" = "1"
+          SUBSCRIPTION_COLUMN=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
+            psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'kick_subscriptions' AND column_name = 'last_seen_at'" | tr -d '[:space:]')
+          test "$SUBSCRIPTION_COLUMN" = "1"
+          WEBHOOK_OBSERVATION_COLUMN=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
+            psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'kick_subscriptions' AND column_name = 'last_webhook_at'" | tr -d '[:space:]')
+          test "$WEBHOOK_OBSERVATION_COLUMN" = "1"
+          MAX_CONNECTIONS=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
+            psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SHOW max_connections" | tr -d '[:space:]')
+          test "$MAX_CONNECTIONS" = "20"
+          SHARED_BUFFERS=$(docker exec -u postgres -e PGPASSWORD=voxykick-smoke-password-123 voxykick-smoke \
+            psql -h 127.0.0.1 -U voxykick -d voxykick -Atc "SHOW shared_buffers" | tr -d '[:space:]')
+          test "$SHARED_BUFFERS" = "64MB"
+          PG_PID=$(docker exec voxykick-smoke head -n 1 /home/container/data/postgres/postmaster.pid)
+          docker exec voxykick-smoke gosu postgres pg_ctl -D /home/container/data/postgres -m fast stop
+          STOPPED=0
+          for attempt in $(seq 1 15); do
+            if [ "$(docker inspect -f '{{.State.Running}}' voxykick-smoke 2>/dev/null || true)" != "true" ]; then
+              STOPPED=1
+              break
+            fi
+            sleep 1
+          done
+          test "$STOPPED" = "1"
+          echo "VoxyKick container, health endpoint, webhook challenge, migrations, retention index, subscription schema, tuned PostgreSQL 19 settings and process-supervision smoke test passed."

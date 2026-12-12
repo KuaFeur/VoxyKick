@@ -1,0 +1,53 @@
+name: Rust CI and PostgreSQL 19
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_USER: voxykick
+          POSTGRES_PASSWORD: voxykick_ci_password
+          POSTGRES_DB: voxykick_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U voxykick -d voxykick_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      POSTGRES_USER: voxykick
+      POSTGRES_PASSWORD: voxykick_ci_password
+      POSTGRES_DB: voxykick_ci
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: 5432
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all && cargo fmt --all -- --check
+      - name: Compile
+        run: cargo check --all-targets
+      - name: Test
+        run: cargo test --all-targets
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Assert PostgreSQL 19
+        run: |
+          docker run --rm --network host -e PGPASSWORD="$POSTGRES_PASSWORD" postgres:19 \
+            psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SHOW server_version_num" \
+            | awk '{ if ($1 < 190000 || $1 >= 200000) exit 1; print "PostgreSQL 19 verified" }'

@@ -1,0 +1,122 @@
+{
+  "_comment": "VoxyKick - single-container Egg with Rust service and embedded PostgreSQL 19",
+  "meta": {
+    "version": "PTDL_v2",
+    "update_url": null
+  },
+  "exported_at": "2026-12-11T00:00:00+00:00",
+  "name": "VoxyKick",
+  "author": "Kua <https://github.com/KuaFeur>",
+  "description": "Kick live-start event gateway. Official signed webhooks are primary; PostgreSQL 19-backed API reconciliation recovers missed live-start events.",
+  "features": null,
+  "docker_images": {
+    "ghcr.io/kuafeur/voxykick:latest": "ghcr.io/kuafeur/voxykick:latest"
+  },
+  "file_denylist": [],
+  "startup": "bash /usr/local/bin/voxykick-entrypoint",
+  "config": {
+    "files": "{}",
+    "startup": "{\"done\":\"VoxyKick HTTP server starting\"}",
+    "logs": "{}",
+    "stop": "^C"
+  },
+  "scripts": {
+    "installation": {
+      "script": "#!/bin/bash\n# The container image already contains the Rust binary and PostgreSQL 19.\n# No additional installation is required.\nexit 0",
+      "container": "debian:bookworm-slim",
+      "entrypoint": "bash"
+    }
+  },
+  "variables": [
+    {
+      "name": "HTTP Port",
+      "description": "Internal HTTP port. Allocate this port in Pelican and expose it through HTTPS.",
+      "env_variable": "PORT",
+      "default_value": "8080",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|integer|between:1,65535",
+      "field_type": "text"
+    },
+    {
+      "name": "Rust Log Level",
+      "description": "Tracing filter, for example info,sqlx=warn.",
+      "env_variable": "RUST_LOG",
+      "default_value": "info,sqlx=warn",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string|max:255",
+      "field_type": "text"
+    },
+    {
+      "name": "PostgreSQL Database Password",
+      "description": "Internal PostgreSQL 19 password. Use a long random value.",
+      "env_variable": "POSTGRES_PASSWORD",
+      "default_value": "",
+      "user_viewable": false,
+      "user_editable": true,
+      "rules": "required|string|min:16|max:128",
+      "field_type": "password"
+    },
+    {
+      "name": "Kick Client ID",
+      "description": "Client ID from the Kick Developer application.",
+      "env_variable": "KICK_CLIENT_ID",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string|max:128",
+      "field_type": "text"
+    },
+    {
+      "name": "Kick Client Secret",
+      "description": "Client Secret from the Kick Developer application. App Access Tokens are obtained automatically.",
+      "env_variable": "KICK_CLIENT_SECRET",
+      "default_value": "",
+      "user_viewable": false,
+      "user_editable": true,
+      "rules": "required|string|min:16|max:256",
+      "field_type": "password"
+    },
+    {
+      "name": "Kick Broadcaster IDs",
+      "description": "Comma-separated numeric Kick broadcaster user IDs to subscribe to and reconcile.",
+      "env_variable": "KICK_BROADCASTER_IDS",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string|max:131072",
+      "field_type": "text"
+    },
+    {
+      "name": "Public HTTPS URL",
+      "description": "Public base URL of this VoxyKick instance. Set the Kick application webhook URL to this value followed by /webhooks/kick.",
+      "env_variable": "PUBLIC_URL",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string|url|max:512",
+      "field_type": "text"
+    },
+    {
+      "name": "Destination Webhook URL",
+      "description": "HTTPS endpoint receiving normalized live.started events.",
+      "env_variable": "TARGET_WEBHOOK_URL",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "required|string|url|max:1024",
+      "field_type": "text"
+    },
+    {
+      "name": "Destination Webhook Token",
+      "description": "Optional Bearer token sent to TARGET_WEBHOOK_URL.",
+      "env_variable": "TARGET_WEBHOOK_TOKEN",
+      "default_value": "",
+      "user_viewable": false,
+      "user_editable": true,
+      "rules": "nullable|string|max:512",
+      "field_type": "password"
+    }
+  ]
+}
