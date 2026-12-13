@@ -18,7 +18,12 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use signature::Verifier;
 use sqlx::{postgres::PgPoolOptions, PgPool};
-use std::{env, net::SocketAddr, sync::Arc, time::{Duration, Instant}};
+use std::{
+    env,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tracing::{error, info, warn};
 
@@ -44,23 +49,31 @@ struct Config {
 
 fn required_https_url(name: &str) -> Result<String, String> {
     let value = env::var(name).map_err(|_| format!("{name} is required"))?;
-    let parsed = reqwest::Url::parse(&value).map_err(|error| format!("{name} is invalid: {error}"))?;
-    if parsed.scheme() != "https" || parsed.host_str().is_none()
-        || !parsed.username().is_empty() || parsed.password().is_some()
+    let parsed =
+        reqwest::Url::parse(&value).map_err(|error| format!("{name} is invalid: {error}"))?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
     {
-        return Err(format!("{name} must be an HTTPS URL without embedded credentials"));
+        return Err(format!(
+            "{name} must be an HTTPS URL without embedded credentials"
+        ));
     }
     Ok(value)
 }
 
 impl Config {
     fn from_env() -> Result<Self, String> {
-        let mut broadcaster_ids = env::var("KICK_BROADCASTER_IDS").unwrap_or_default()
+        let mut broadcaster_ids = env::var("KICK_BROADCASTER_IDS")
+            .unwrap_or_default()
             .split(',')
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(|value| {
-                let id = value.parse::<i64>().map_err(|_| format!("invalid Kick broadcaster ID: {value}"))?;
+                let id = value
+                    .parse::<i64>()
+                    .map_err(|_| format!("invalid Kick broadcaster ID: {value}"))?;
                 if id <= 0 {
                     return Err(format!("Kick broadcaster ID must be positive: {value}"));
                 }
@@ -74,18 +87,29 @@ impl Config {
         broadcaster_ids.dedup();
 
         Ok(Self {
-            port: env::var("PORT").unwrap_or_else(|_| "8080".into()).parse().map_err(|e| format!("invalid PORT: {e}"))?,
+            port: env::var("PORT")
+                .unwrap_or_else(|_| "8080".into())
+                .parse()
+                .map_err(|e| format!("invalid PORT: {e}"))?,
             target_url: required_https_url("TARGET_WEBHOOK_URL")?,
-            target_token: env::var("TARGET_WEBHOOK_TOKEN").ok().filter(|value| !value.trim().is_empty()),
-            kick_client_id: env::var("KICK_CLIENT_ID").map_err(|_| "KICK_CLIENT_ID is required".to_string())?,
-            kick_client_secret: env::var("KICK_CLIENT_SECRET").map_err(|_| "KICK_CLIENT_SECRET is required".to_string())?,
+            target_token: env::var("TARGET_WEBHOOK_TOKEN")
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
+            kick_client_id: env::var("KICK_CLIENT_ID")
+                .map_err(|_| "KICK_CLIENT_ID is required".to_string())?,
+            kick_client_secret: env::var("KICK_CLIENT_SECRET")
+                .map_err(|_| "KICK_CLIENT_SECRET is required".to_string())?,
             broadcaster_ids,
             public_url: required_https_url("PUBLIC_URL")?,
-            pg_password: env::var("POSTGRES_PASSWORD").map_err(|_| "POSTGRES_PASSWORD is required".to_string())?,
+            pg_password: env::var("POSTGRES_PASSWORD")
+                .map_err(|_| "POSTGRES_PASSWORD is required".to_string())?,
             pg_user: env::var("POSTGRES_USER").unwrap_or_else(|_| "voxykick".into()),
             pg_database: env::var("POSTGRES_DB").unwrap_or_else(|_| "voxykick".into()),
             pg_host: env::var("POSTGRES_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
-            pg_port: env::var("POSTGRES_PORT").unwrap_or_else(|_| "5432".into()).parse().map_err(|e| format!("invalid POSTGRES_PORT: {e}"))?,
+            pg_port: env::var("POSTGRES_PORT")
+                .unwrap_or_else(|_| "5432".into())
+                .parse()
+                .map_err(|e| format!("invalid POSTGRES_PORT: {e}"))?,
         })
     }
 }
@@ -189,8 +213,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
     match sqlx::query("SELECT 1").execute(&state.pool).await {
-        Ok(_) => (StatusCode::OK, Json(json!({"status":"ok","service":"VoxyKick","database":"ok"}))),
-        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"status":"degraded","service":"VoxyKick","database":"unavailable"}))),
+        Ok(_) => (
+            StatusCode::OK,
+            Json(json!({"status":"ok","service":"VoxyKick","database":"ok"})),
+        ),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status":"degraded","service":"VoxyKick","database":"unavailable"})),
+        ),
     }
 }
 
@@ -205,9 +235,19 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
             Ok(v) => v,
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         };
-        return value.get("challenge")
+        return value
+            .get("challenge")
             .and_then(Value::as_str)
-            .map(|challenge| ([(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")], challenge.to_owned()).into_response())
+            .map(|challenge| {
+                (
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        "text/plain; charset=utf-8",
+                    )],
+                    challenge.to_owned(),
+                )
+                    .into_response()
+            })
             .unwrap_or_else(|| StatusCode::BAD_REQUEST.into_response());
     }
 
@@ -230,7 +270,9 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
-    if let Err(err) = verify_kick_signature(&state, &message_id, &timestamp, &body, &signature).await {
+    if let Err(err) =
+        verify_kick_signature(&state, &message_id, &timestamp, &body, &signature).await
+    {
         warn!(%message_id, error = %err, "Rejected invalid Kick webhook signature");
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -273,8 +315,12 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
     // which can temporarily omit subscriptions that Kick accepted.
     if let Some(subscription_id) = subscription_id.as_deref() {
         if let Err(err) = sqlx::query(
-            "UPDATE kick_subscriptions SET last_webhook_at=NOW() WHERE subscription_id=$1"
-        ).bind(subscription_id).execute(&mut *tx).await {
+            "UPDATE kick_subscriptions SET last_webhook_at=NOW() WHERE subscription_id=$1",
+        )
+        .bind(subscription_id)
+        .execute(&mut *tx)
+        .await
+        {
             error!(%message_id, error = %err, "Could not record observed Kick subscription");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
@@ -282,7 +328,9 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
 
     if event_type == "livestream.status.updated" {
         match serde_json::from_value::<LiveStatus>(payload.clone()) {
-            Ok(live) if live.is_live && state.broadcaster_ids.contains(&live.broadcaster.user_id) => {
+            Ok(live)
+                if live.is_live && state.broadcaster_ids.contains(&live.broadcaster.user_id) =>
+            {
                 if DateTime::parse_from_rfc3339(&live.started_at).is_err() {
                     warn!(%message_id, started_at = %live.started_at, "Ignoring Kick live-start event with invalid started_at");
                     return StatusCode::BAD_REQUEST.into_response();
@@ -344,7 +392,9 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
                 }
             }
             Ok(_) => {}
-            Err(err) => warn!(%message_id, error = %err, "Ignoring malformed livestream status payload"),
+            Err(err) => {
+                warn!(%message_id, error = %err, "Ignoring malformed livestream status payload")
+            }
         }
     }
 
@@ -364,8 +414,14 @@ fn header(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 fn timestamp_is_fresh(timestamp: &str) -> bool {
-    let Ok(parsed) = DateTime::parse_from_rfc3339(timestamp) else { return false; };
-    Utc::now().signed_duration_since(parsed.with_timezone(&Utc)).num_seconds().abs() <= MAX_CLOCK_SKEW_SECONDS
+    let Ok(parsed) = DateTime::parse_from_rfc3339(timestamp) else {
+        return false;
+    };
+    Utc::now()
+        .signed_duration_since(parsed.with_timezone(&Utc))
+        .num_seconds()
+        .abs()
+        <= MAX_CLOCK_SKEW_SECONDS
 }
 
 async fn verify_kick_signature(
@@ -378,7 +434,9 @@ async fn verify_kick_signature(
     let key = {
         let cached = state.public_key.read().await;
         match cached.as_ref() {
-            Some((key, fetched_at)) if fetched_at.elapsed() < Duration::from_secs(6 * 60 * 60) => key.clone(),
+            Some((key, fetched_at)) if fetched_at.elapsed() < Duration::from_secs(6 * 60 * 60) => {
+                key.clone()
+            }
             _ => {
                 drop(cached);
                 refresh_public_key(state, false).await?
@@ -402,7 +460,8 @@ fn verify_signature_with_key(
     body: &[u8],
     signature_b64: &str,
 ) -> Result<(), String> {
-    let signature_bytes = STANDARD.decode(signature_b64)
+    let signature_bytes = STANDARD
+        .decode(signature_b64)
         .map_err(|e| format!("invalid base64 signature: {e}"))?;
     let signature = Signature::try_from(signature_bytes.as_slice())
         .map_err(|e| format!("invalid signature: {e}"))?;
@@ -424,20 +483,38 @@ async fn refresh_public_key(state: &AppState, force: bool) -> Result<RsaPublicKe
     {
         let cached = state.public_key.read().await;
         if let Some((key, fetched_at)) = cached.as_ref() {
-            let max_age = if force { Duration::from_secs(30) } else { Duration::from_secs(6 * 60 * 60) };
+            let max_age = if force {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(6 * 60 * 60)
+            };
             if fetched_at.elapsed() < max_age {
                 return Ok(key.clone());
             }
         }
     }
-    let response = state.client.get(KICK_PUBLIC_KEY_URL).send().await.map_err(|e| e.to_string())?;
+    let response = state
+        .client
+        .get(KICK_PUBLIC_KEY_URL)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
     if !response.status().is_success() {
-        return Err(format!("Kick public-key endpoint returned {}", response.status()));
+        return Err(format!(
+            "Kick public-key endpoint returned {}",
+            response.status()
+        ));
     }
-    let value: Value = response.json().await.map_err(|e| format!("invalid Kick public-key response: {e}"))?;
-    let pem = value.pointer("/data/public_key").and_then(Value::as_str)
+    let value: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("invalid Kick public-key response: {e}"))?;
+    let pem = value
+        .pointer("/data/public_key")
+        .and_then(Value::as_str)
         .ok_or_else(|| "Kick public-key response did not contain data.public_key".to_string())?;
-    let key = RsaPublicKey::from_public_key_pem(pem).map_err(|e| format!("could not parse Kick public key: {e}"))?;
+    let key = RsaPublicKey::from_public_key_pem(pem)
+        .map_err(|e| format!("could not parse Kick public key: {e}"))?;
     *state.public_key.write().await = Some((key.clone(), Instant::now()));
     Ok(key)
 }
@@ -446,14 +523,24 @@ fn stream_start_is_recent(started_at: &str, now: DateTime<Utc>) -> bool {
     let Ok(started_at) = DateTime::parse_from_rfc3339(started_at) else {
         return false;
     };
-    let age_seconds = now.signed_duration_since(started_at.with_timezone(&Utc)).num_seconds();
+    let age_seconds = now
+        .signed_duration_since(started_at.with_timezone(&Utc))
+        .num_seconds();
     (-MAX_CLOCK_SKEW_SECONDS..=60).contains(&age_seconds)
 }
 
-fn canonical_live_event_id(broadcaster_id: i64, started_at: Option<&str>, fallback: &str) -> String {
+fn canonical_live_event_id(
+    broadcaster_id: i64,
+    started_at: Option<&str>,
+    fallback: &str,
+) -> String {
     let canonical_time = started_at
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.with_timezone(&Utc).to_rfc3339_opts(SecondsFormat::Nanos, true));
+        .map(|value| {
+            value
+                .with_timezone(&Utc)
+                .to_rfc3339_opts(SecondsFormat::Nanos, true)
+        });
     match canonical_time {
         Some(value) => format!("live-start:{broadcaster_id}:{value}"),
         None => format!("live-start:{broadcaster_id}:{fallback}"),
@@ -477,29 +564,49 @@ async fn polling_worker(state: AppState) {
 async fn poll_active_streams(state: &AppState) -> Result<(), String> {
     let token = app_access_token(state).await?;
     for chunk in state.broadcaster_ids.chunks(100) {
-        let params: Vec<(String, String)> = chunk.iter()
+        let params: Vec<(String, String)> = chunk
+            .iter()
             .map(|id| ("user_id".to_string(), id.to_string()))
             .collect();
-        let response = state.client
+        let response = state
+            .client
             .get("https://api.kick.com/public/v1/users/livestreams")
             .bearer_auth(&token)
             .query(&params)
-            .send().await.map_err(|e| format!("Kick livestream poll failed: {e}"))?;
+            .send()
+            .await
+            .map_err(|e| format!("Kick livestream poll failed: {e}"))?;
         if response.status() == StatusCode::UNAUTHORIZED {
             *state.token_cache.lock().await = None;
-            return Err("Kick rejected the cached App Access Token while polling livestreams".into());
+            return Err(
+                "Kick rejected the cached App Access Token while polling livestreams".into(),
+            );
         }
         if !response.status().is_success() {
-            return Err(format!("Kick livestream poll returned {}", response.status()));
+            return Err(format!(
+                "Kick livestream poll returned {}",
+                response.status()
+            ));
         }
-        let response: Value = response.json().await.map_err(|e| format!("invalid Kick livestream response: {e}"))?;
-        let streams = response.get("data").and_then(Value::as_array).cloned()
+        let response: Value = response
+            .json()
+            .await
+            .map_err(|e| format!("invalid Kick livestream response: {e}"))?;
+        let streams = response
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
             .ok_or_else(|| "Kick livestream response did not contain a data array".to_string())?;
         let previous_rows = sqlx::query_as::<_, (i64, bool, Option<String>, Option<String>)>(
             "SELECT broadcaster_user_id, is_live, live_stream_id, started_at FROM live_state WHERE broadcaster_user_id = ANY($1)"
         ).bind(chunk.to_vec()).fetch_all(&state.pool).await.map_err(|e| e.to_string())?;
-        let previous_states: std::collections::HashMap<i64, (bool, Option<String>, Option<String>)> =
-            previous_rows.into_iter().map(|(id, is_live, stream_id, started_at)| (id, (is_live, stream_id, started_at))).collect();
+        let previous_states: std::collections::HashMap<
+            i64,
+            (bool, Option<String>, Option<String>),
+        > = previous_rows
+            .into_iter()
+            .map(|(id, is_live, stream_id, started_at)| (id, (is_live, stream_id, started_at)))
+            .collect();
         let mut state_ids = Vec::with_capacity(chunk.len());
         let mut state_live = Vec::with_capacity(chunk.len());
         let mut state_stream_ids = Vec::with_capacity(chunk.len());
@@ -507,7 +614,10 @@ async fn poll_active_streams(state: &AppState) -> Result<(), String> {
 
         for broadcaster_id in chunk {
             let stream = streams.iter().find(|stream| {
-                stream.pointer("/broadcaster_user/id").and_then(Value::as_i64) == Some(*broadcaster_id)
+                stream
+                    .pointer("/broadcaster_user/id")
+                    .and_then(Value::as_i64)
+                    == Some(*broadcaster_id)
             });
             let previous = previous_states.get(broadcaster_id);
 
@@ -521,10 +631,17 @@ async fn poll_active_streams(state: &AppState) -> Result<(), String> {
                     .map_err(|error| format!("Kick returned invalid started_at for broadcaster {broadcaster_id}: {error}"))?;
                 let first_observation = previous.is_none();
                 let was_live = previous.map(|(is_live, _, _)| *is_live).unwrap_or(false);
-                let changed_stream = previous.is_some_and(|(_, previous_id, previous_started_at)| {
-                    previous_id.as_deref().is_some_and(|previous_id| previous_id != stream_id)
-                        || previous_started_at.as_deref().is_some_and(|previous_started_at| previous_started_at != started_at)
-                });
+                let changed_stream =
+                    previous.is_some_and(|(_, previous_id, previous_started_at)| {
+                        previous_id
+                            .as_deref()
+                            .is_some_and(|previous_id| previous_id != stream_id)
+                            || previous_started_at
+                                .as_deref()
+                                .is_some_and(|previous_started_at| {
+                                    previous_started_at != started_at
+                                })
+                    });
                 // A cold start must establish a baseline instead of announcing every
                 // broadcaster who was already live before this instance started.
                 let should_emit = if first_observation {
@@ -534,9 +651,16 @@ async fn poll_active_streams(state: &AppState) -> Result<(), String> {
                 };
 
                 if should_emit {
-                    let username = stream.pointer("/broadcaster_user/username").and_then(Value::as_str).unwrap_or_default();
-                    let slug = stream.pointer("/channel/slug").and_then(Value::as_str).unwrap_or_default();
-                    let event_id = canonical_live_event_id(*broadcaster_id, Some(started_at), stream_id);
+                    let username = stream
+                        .pointer("/broadcaster_user/username")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let slug = stream
+                        .pointer("/channel/slug")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let event_id =
+                        canonical_live_event_id(*broadcaster_id, Some(started_at), stream_id);
                     let normalized = json!({
                         "provider": "kick",
                         "event": "live.started",
@@ -551,7 +675,15 @@ async fn poll_active_streams(state: &AppState) -> Result<(), String> {
                         "detected_by": "api_reconciliation",
                         "received_at": Utc::now()
                     });
-                    enqueue_polled_event(state, &event_id, *broadcaster_id, stream_id, started_at, &normalized).await?;
+                    enqueue_polled_event(
+                        state,
+                        &event_id,
+                        *broadcaster_id,
+                        stream_id,
+                        started_at,
+                        &normalized,
+                    )
+                    .await?;
                 }
 
                 state_ids.push(*broadcaster_id);
@@ -592,7 +724,10 @@ async fn enqueue_polled_event(
             "INSERT INTO deliveries (message_id, target_url, payload) VALUES ($1,$2,$3) ON CONFLICT (message_id) DO NOTHING"
         ).bind(event_id).bind(&state.target_url).bind(payload)
             .execute(&mut *tx).await.map_err(|e| e.to_string())?;
-        info!(broadcaster_id, stream_id, started_at, "Queued live-start event from Kick API reconciliation");
+        info!(
+            broadcaster_id,
+            stream_id, started_at, "Queued live-start event from Kick API reconciliation"
+        );
     }
     tx.commit().await.map_err(|e| e.to_string())?;
     if inserted {
@@ -622,18 +757,24 @@ async fn app_access_token(state: &AppState) -> Result<String, String> {
         }
     }
 
-    let response = state.client
+    let response = state
+        .client
         .post("https://id.kick.com/oauth/token")
         .form(&[
             ("grant_type", "client_credentials"),
             ("client_id", state.kick_client_id.as_str()),
             ("client_secret", state.kick_client_secret.as_str()),
         ])
-        .send().await.map_err(|e| format!("Kick OAuth request failed: {e}"))?;
+        .send()
+        .await
+        .map_err(|e| format!("Kick OAuth request failed: {e}"))?;
     if !response.status().is_success() {
         return Err(format!("Kick OAuth returned {}", response.status()));
     }
-    let token: AppTokenResponse = response.json().await.map_err(|e| format!("invalid Kick OAuth response: {e}"))?;
+    let token: AppTokenResponse = response
+        .json()
+        .await
+        .map_err(|e| format!("invalid Kick OAuth response: {e}"))?;
     let expires_in = token.expires_in.saturating_sub(30).max(1);
     *cached = Some(CachedToken {
         access_token: token.access_token.clone(),
@@ -663,41 +804,63 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
     let token = app_access_token(state).await?;
     info!(callback = %format!("{}/webhooks/kick", state.public_url.trim_end_matches('/')), "Synchronizing Kick live-start subscriptions");
 
-    let response = state.client
+    let response = state
+        .client
         .get("https://api.kick.com/public/v1/events/subscriptions")
         .bearer_auth(&token)
-        .send().await.map_err(|e| format!("Kick subscription listing failed: {e}"))?;
+        .send()
+        .await
+        .map_err(|e| format!("Kick subscription listing failed: {e}"))?;
     if response.status() == StatusCode::UNAUTHORIZED {
         *state.token_cache.lock().await = None;
         return Err("Kick rejected the cached App Access Token while listing subscriptions".into());
     }
     if !response.status().is_success() {
-        return Err(format!("Kick subscription listing returned {}", response.status()));
+        return Err(format!(
+            "Kick subscription listing returned {}",
+            response.status()
+        ));
     }
-    let listing: Value = response.json().await.map_err(|e| format!("invalid Kick subscription listing: {e}"))?;
-    let subscriptions = listing.get("data").and_then(Value::as_array)
+    let listing: Value = response
+        .json()
+        .await
+        .map_err(|e| format!("invalid Kick subscription listing: {e}"))?;
+    let subscriptions = listing
+        .get("data")
+        .and_then(Value::as_array)
         .ok_or_else(|| "Kick subscription listing did not contain a data array".to_string())?;
 
     let mut existing = std::collections::HashMap::<i64, String>::new();
     // Kick's subscription listing can lag immediately after a successful create.
     // Remember recently confirmed creates locally to avoid duplicate POSTs during
     // that consistency window; stale records are still repaired by reconciliation.
-    let locally_registered_unobserved: std::collections::HashSet<i64> = sqlx::query_scalar::<_, i64>(
-        "SELECT broadcaster_user_id FROM kick_subscriptions WHERE last_seen_at IS NULL"
-    ).fetch_all(&state.pool).await.map_err(|e| e.to_string())?.into_iter().collect();
+    let locally_registered_unobserved: std::collections::HashSet<i64> =
+        sqlx::query_scalar::<_, i64>(
+            "SELECT broadcaster_user_id FROM kick_subscriptions WHERE last_seen_at IS NULL",
+        )
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .collect();
 
     for subscription in subscriptions {
-        let is_target_event = subscription.get("event").and_then(Value::as_str) == Some("livestream.status.updated")
+        let is_target_event = subscription.get("event").and_then(Value::as_str)
+            == Some("livestream.status.updated")
             && subscription.get("version").and_then(Value::as_i64) == Some(1)
             && subscription.get("method").and_then(Value::as_str) == Some("webhook");
         if !is_target_event {
             continue;
         }
         if let (Some(broadcaster_id), Some(subscription_id)) = (
-            subscription.get("broadcaster_user_id").and_then(Value::as_i64),
+            subscription
+                .get("broadcaster_user_id")
+                .and_then(Value::as_i64),
             subscription.get("id").and_then(Value::as_str),
         ) {
-            existing.entry(broadcaster_id).or_insert_with(|| subscription_id.to_owned());
+            existing
+                .entry(broadcaster_id)
+                .or_insert_with(|| subscription_id.to_owned());
         }
     }
 
@@ -715,7 +878,8 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
             continue;
         }
 
-        let response = state.client
+        let response = state
+            .client
             .post("https://api.kick.com/public/v1/events/subscriptions")
             .bearer_auth(&token)
             .json(&json!({
@@ -723,11 +887,15 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
                 "method": "webhook",
                 "events": [{"name": "livestream.status.updated", "version": 1}]
             }))
-            .send().await.map_err(|e| format!("subscription request for {broadcaster_id} failed: {e}"))?;
+            .send()
+            .await
+            .map_err(|e| format!("subscription request for {broadcaster_id} failed: {e}"))?;
 
         if response.status() == StatusCode::UNAUTHORIZED {
             *state.token_cache.lock().await = None;
-            return Err("Kick rejected the cached App Access Token while creating subscriptions".into());
+            return Err(
+                "Kick rejected the cached App Access Token while creating subscriptions".into(),
+            );
         }
         if !response.status().is_success() {
             let status = response.status();
@@ -737,13 +905,24 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
             continue;
         }
 
-        let result: Value = response.json().await.map_err(|e| format!("invalid subscription response for {broadcaster_id}: {e}"))?;
-        if let Some(api_error) = result.pointer("/data/0/error").and_then(Value::as_str).filter(|value| !value.is_empty()) {
+        let result: Value = response
+            .json()
+            .await
+            .map_err(|e| format!("invalid subscription response for {broadcaster_id}: {e}"))?;
+        if let Some(api_error) = result
+            .pointer("/data/0/error")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
             warn!(broadcaster_id, %api_error, "Kick did not create the live-start subscription");
             incomplete = true;
             continue;
         }
-        let Some(subscription_id) = result.pointer("/data/0/subscription_id").and_then(Value::as_str).filter(|value| !value.is_empty()) else {
+        let Some(subscription_id) = result
+            .pointer("/data/0/subscription_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        else {
             warn!(broadcaster_id, response = %result, "Kick response did not confirm a subscription ID");
             incomplete = true;
             continue;
@@ -754,7 +933,10 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
         ).bind(broadcaster_id).bind(subscription_id)
             .execute(&state.pool).await.map_err(|e| e.to_string())?;
 
-        info!(broadcaster_id, subscription_id, "Kick live-start subscription registered");
+        info!(
+            broadcaster_id,
+            subscription_id, "Kick live-start subscription registered"
+        );
     }
     if incomplete {
         Err("one or more Kick live-start subscriptions remain unregistered".into())
@@ -820,8 +1002,14 @@ async fn delivery_worker(state: AppState) {
 
 async fn deliver_one(state: &AppState, item: Delivery) {
     let request_started = Instant::now();
-    let queue_ms = Utc::now().signed_duration_since(item.created_at).num_milliseconds().max(0);
-    let request = state.client.post(&item.target_url).json(&item.payload)
+    let queue_ms = Utc::now()
+        .signed_duration_since(item.created_at)
+        .num_milliseconds()
+        .max(0);
+    let request = state
+        .client
+        .post(&item.target_url)
+        .json(&item.payload)
         .header("X-VoxyKick-Event", "live.started")
         .header("X-VoxyKick-Event-Id", &item.message_id);
     let request = if let Some(token) = state.target_token.as_deref() {
@@ -831,8 +1019,12 @@ async fn deliver_one(state: &AppState, item: Delivery) {
     };
     match request.send().await {
         Ok(response) if response.status().is_success() => {
-            if let Err(err) = sqlx::query("UPDATE deliveries SET delivered_at=NOW(), last_error=NULL WHERE id=$1")
-                .bind(item.id).execute(&state.pool).await {
+            if let Err(err) =
+                sqlx::query("UPDATE deliveries SET delivered_at=NOW(), last_error=NULL WHERE id=$1")
+                    .bind(item.id)
+                    .execute(&state.pool)
+                    .await
+            {
                 error!(delivery_id=item.id, error=%err, "Could not mark delivery complete");
             } else {
                 info!(
@@ -869,7 +1061,19 @@ async fn claim_deliveries(pool: &PgPool, limit: i64) -> Result<Vec<Delivery>, sq
     let rows = sqlx::query_as::<_, (i64, String, String, Value, i32, DateTime<Utc>)>(
         "WITH selected AS (SELECT id FROM deliveries WHERE delivered_at IS NULL AND next_attempt_at <= NOW() ORDER BY next_attempt_at, created_at LIMIT $1 FOR UPDATE SKIP LOCKED) UPDATE deliveries d SET attempts=d.attempts+1 FROM selected s WHERE d.id=s.id RETURNING d.id,d.message_id,d.target_url,d.payload,d.attempts,d.created_at"
     ).bind(limit).fetch_all(pool).await?;
-    Ok(rows.into_iter().map(|(id,message_id,target_url,payload,attempts,created_at)| Delivery { id,message_id,target_url,payload,attempts,created_at }).collect())
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, message_id, target_url, payload, attempts, created_at)| Delivery {
+                id,
+                message_id,
+                target_url,
+                payload,
+                attempts,
+                created_at,
+            },
+        )
+        .collect())
 }
 
 async fn retry_delivery(pool: &PgPool, id: i64, attempts: i32, reason: String) {
@@ -891,9 +1095,9 @@ mod tests {
         use rsa::{pkcs1v15::SigningKey, pkcs8::DecodePrivateKey, RsaPrivateKey};
         use signature::{SignatureEncoding, Signer};
 
-        let private = RsaPrivateKey::from_pkcs8_pem(
-            include_str!("../tests/fixtures/test-private.pem")
-        ).unwrap();
+        let private =
+            RsaPrivateKey::from_pkcs8_pem(include_str!("../tests/fixtures/test-private.pem"))
+                .unwrap();
         let public = RsaPublicKey::from(&private);
         let message_id = "01JTESTMESSAGEID000000000000";
         let timestamp = "2026-12-11T12:00:00Z";
@@ -908,7 +1112,14 @@ mod tests {
         let encoded = STANDARD.encode(signature.to_bytes());
 
         assert!(verify_signature_with_key(&public, message_id, timestamp, body, &encoded).is_ok());
-        assert!(verify_signature_with_key(&public, message_id, timestamp, br#"{"is_live":false}"#, &encoded).is_err());
+        assert!(verify_signature_with_key(
+            &public,
+            message_id,
+            timestamp,
+            br#"{"is_live":false}"#,
+            &encoded
+        )
+        .is_err());
     }
 
     #[tokio::test]
@@ -921,12 +1132,22 @@ mod tests {
         ) else {
             return;
         };
-        let port = env::var("POSTGRES_PORT").unwrap_or_else(|_| "5432".into()).parse().unwrap();
-        let pool = PgPoolOptions::new().max_connections(2)
+        let port = env::var("POSTGRES_PORT")
+            .unwrap_or_else(|_| "5432".into())
+            .parse()
+            .unwrap();
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
             .connect_with(
                 sqlx::postgres::PgConnectOptions::new()
-                    .host(&host).port(port).username(&user).password(&password).database(&database)
-            ).await.unwrap();
+                    .host(&host)
+                    .port(port)
+                    .username(&user)
+                    .password(&password)
+                    .database(&database),
+            )
+            .await
+            .unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
 
         let ids = vec![9876543210123_i64, 9876543210124_i64];
@@ -943,14 +1164,19 @@ mod tests {
         ).bind(&ids).fetch_all(&pool).await.unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().any(|(id, is_live, stream_id, start)| {
-            *id == ids[0] && *is_live && stream_id.as_deref() == Some("test-stream-id")
+            *id == ids[0]
+                && *is_live
+                && stream_id.as_deref() == Some("test-stream-id")
                 && start.as_deref() == Some("2026-12-11T12:00:00Z")
         }));
         assert!(rows.iter().any(|(id, is_live, stream_id, start)| {
             *id == ids[1] && !*is_live && stream_id.is_none() && start.is_none()
         }));
         sqlx::query("DELETE FROM live_state WHERE broadcaster_user_id = ANY($1)")
-            .bind(&ids).execute(&pool).await.unwrap();
+            .bind(&ids)
+            .execute(&pool)
+            .await
+            .unwrap();
         pool.close().await;
     }
 
@@ -968,12 +1194,22 @@ mod tests {
         ) else {
             return;
         };
-        let port = env::var("POSTGRES_PORT").unwrap_or_else(|_| "5432".into()).parse().unwrap();
-        let pool = PgPoolOptions::new().max_connections(4)
+        let port = env::var("POSTGRES_PORT")
+            .unwrap_or_else(|_| "5432".into())
+            .parse()
+            .unwrap();
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
             .connect_with(
                 sqlx::postgres::PgConnectOptions::new()
-                    .host(&host).port(port).username(&user).password(&password).database(&database)
-            ).await.unwrap();
+                    .host(&host)
+                    .port(port)
+                    .username(&user)
+                    .password(&password)
+                    .database(&database),
+            )
+            .await
+            .unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
 
         let broadcaster_id = 9876543210456_i64;
@@ -995,9 +1231,9 @@ mod tests {
         });
         let body = serde_json::to_vec(&payload).unwrap();
 
-        let private = RsaPrivateKey::from_pkcs8_pem(
-            include_str!("../tests/fixtures/test-private.pem")
-        ).unwrap();
+        let private =
+            RsaPrivateKey::from_pkcs8_pem(include_str!("../tests/fixtures/test-private.pem"))
+                .unwrap();
         let public = RsaPublicKey::from(&private);
         let mut signed = Vec::new();
         signed.extend_from_slice(message_id.as_bytes());
@@ -1009,11 +1245,26 @@ mod tests {
         let encoded_signature = STANDARD.encode(signature.to_bytes());
 
         let mut headers = HeaderMap::new();
-        headers.insert("Kick-Event-Type", HeaderValue::from_static("livestream.status.updated"));
-        headers.insert("Kick-Event-Message-Id", HeaderValue::from_str(&message_id).unwrap());
-        headers.insert("Kick-Event-Message-Timestamp", HeaderValue::from_str(&timestamp).unwrap());
-        headers.insert("Kick-Event-Signature", HeaderValue::from_str(&encoded_signature).unwrap());
-        headers.insert("Kick-Event-Subscription-Id", HeaderValue::from_static("test-subscription"));
+        headers.insert(
+            "Kick-Event-Type",
+            HeaderValue::from_static("livestream.status.updated"),
+        );
+        headers.insert(
+            "Kick-Event-Message-Id",
+            HeaderValue::from_str(&message_id).unwrap(),
+        );
+        headers.insert(
+            "Kick-Event-Message-Timestamp",
+            HeaderValue::from_str(&timestamp).unwrap(),
+        );
+        headers.insert(
+            "Kick-Event-Signature",
+            HeaderValue::from_str(&encoded_signature).unwrap(),
+        );
+        headers.insert(
+            "Kick-Event-Subscription-Id",
+            HeaderValue::from_static("test-subscription"),
+        );
 
         let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_address = target_listener.local_addr().unwrap();
@@ -1021,9 +1272,17 @@ mod tests {
             axum::serve(
                 target_listener,
                 Router::new()
-                    .route("/event", axum::routing::post(|| async { StatusCode::NO_CONTENT }))
-                    .route("/fail", axum::routing::post(|| async { StatusCode::SERVICE_UNAVAILABLE }))
-            ).await.unwrap();
+                    .route(
+                        "/event",
+                        axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+                    )
+                    .route(
+                        "/fail",
+                        axum::routing::post(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+                    ),
+            )
+            .await
+            .unwrap();
         });
 
         let state = AppState {
@@ -1048,8 +1307,9 @@ mod tests {
         let first = kick_webhook(
             State(state.clone()),
             headers.clone(),
-            Bytes::from(body.clone())
-        ).await;
+            Bytes::from(body.clone()),
+        )
+        .await;
         assert_eq!(first.status(), StatusCode::OK);
 
         let subscription_observed: bool = sqlx::query_scalar(
@@ -1058,9 +1318,12 @@ mod tests {
         assert!(subscription_observed);
 
         let event_id = canonical_live_event_id(broadcaster_id, Some(&started_at), &message_id);
-        let delivery_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM deliveries WHERE message_id=$1"
-        ).bind(&event_id).fetch_one(&pool).await.unwrap();
+        let delivery_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM deliveries WHERE message_id=$1")
+                .bind(&event_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(delivery_count, 1);
 
         let mut claimed = claim_deliveries(&pool, 10).await.unwrap();
@@ -1069,8 +1332,12 @@ mod tests {
         assert_eq!(delivery.message_id, event_id);
         deliver_one(&state, delivery).await;
         let delivered: bool = sqlx::query_scalar(
-            "SELECT delivered_at IS NOT NULL FROM deliveries WHERE message_id=$1"
-        ).bind(&event_id).fetch_one(&pool).await.unwrap();
+            "SELECT delivered_at IS NOT NULL FROM deliveries WHERE message_id=$1",
+        )
+        .bind(&event_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert!(delivered);
 
         let retry_id = format!("test-retry-{}", Utc::now().timestamp_nanos_opt().unwrap());
@@ -1079,10 +1346,13 @@ mod tests {
         sqlx::query(
             "INSERT INTO webhook_inbox (message_id,event_type,payload) VALUES ($1,'live.started',$2)"
         ).bind(&retry_id).bind(&retry_payload).execute(&pool).await.unwrap();
-        sqlx::query(
-            "INSERT INTO deliveries (message_id,target_url,payload) VALUES ($1,$2,$3)"
-        ).bind(&retry_id).bind(&retry_url).bind(&retry_payload)
-            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO deliveries (message_id,target_url,payload) VALUES ($1,$2,$3)")
+            .bind(&retry_id)
+            .bind(&retry_url)
+            .bind(&retry_payload)
+            .execute(&pool)
+            .await
+            .unwrap();
 
         let mut retry_queue = claim_deliveries(&pool, 10).await.unwrap();
         assert_eq!(retry_queue.len(), 1);
@@ -1096,11 +1366,7 @@ mod tests {
         assert!(retry_scheduled);
         target_server.abort();
 
-        let duplicate = kick_webhook(
-            State(state.clone()),
-            headers,
-            Bytes::from(body)
-        ).await;
+        let duplicate = kick_webhook(State(state.clone()), headers, Bytes::from(body)).await;
         assert_eq!(duplicate.status(), StatusCode::OK);
 
         let polled_payload = json!({
@@ -1114,25 +1380,42 @@ mod tests {
             broadcaster_id,
             "test-stream-id",
             &started_at,
-            &polled_payload
-        ).await.unwrap();
+            &polled_payload,
+        )
+        .await
+        .unwrap();
 
-        let final_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM deliveries WHERE message_id=$1"
-        ).bind(&event_id).fetch_one(&pool).await.unwrap();
+        let final_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM deliveries WHERE message_id=$1")
+                .bind(&event_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(final_count, 1);
 
-        let live_state: bool = sqlx::query_scalar(
-            "SELECT is_live FROM live_state WHERE broadcaster_user_id=$1"
-        ).bind(broadcaster_id).fetch_one(&pool).await.unwrap();
+        let live_state: bool =
+            sqlx::query_scalar("SELECT is_live FROM live_state WHERE broadcaster_user_id=$1")
+                .bind(broadcaster_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(live_state);
 
         sqlx::query("DELETE FROM webhook_inbox WHERE message_id = ANY($1)")
-            .bind(vec![message_id, event_id, retry_id]).execute(&pool).await.unwrap();
+            .bind(vec![message_id, event_id, retry_id])
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM live_state WHERE broadcaster_user_id=$1")
-            .bind(broadcaster_id).execute(&pool).await.unwrap();
+            .bind(broadcaster_id)
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM kick_subscriptions WHERE broadcaster_user_id=$1")
-            .bind(broadcaster_id).execute(&pool).await.unwrap();
+            .bind(broadcaster_id)
+            .execute(&pool)
+            .await
+            .unwrap();
         pool.close().await;
     }
 
@@ -1147,7 +1430,8 @@ mod tests {
             "broadcaster":{"user_id":42,"username":"streamer","channel_slug":"streamer"},
             "is_live":true,
             "started_at":"2026-12-11T11:00:00Z"
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(live.is_live);
     }
 
