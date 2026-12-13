@@ -3,7 +3,7 @@ FROM --platform=$BUILDPLATFORM rust:1-bookworm AS builder
 ARG TARGETARCH
 WORKDIR /build
 
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 
 # Compile dependencies in a cacheable layer; application and migration changes
 # only rebuild the VoxyKick crate.
@@ -16,9 +16,9 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then \
       && CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
          AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-         cargo build --release --target aarch64-unknown-linux-gnu; \
+         cargo build --locked --release --target aarch64-unknown-linux-gnu; \
     else \
-      cargo build --release; \
+      cargo build --locked --release; \
     fi
 
 COPY src ./src
@@ -28,10 +28,10 @@ RUN touch src/main.rs && if [ "$TARGETARCH" = "arm64" ]; then \
       CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
       AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-      cargo build --release --target aarch64-unknown-linux-gnu \
+      cargo build --locked --release --target aarch64-unknown-linux-gnu \
       && cp target/aarch64-unknown-linux-gnu/release/voxykick /build/voxykick; \
     else \
-      cargo build --release \
+      cargo build --locked --release \
       && cp target/release/voxykick /build/voxykick; \
     fi
 
