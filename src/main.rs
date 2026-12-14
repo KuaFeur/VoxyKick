@@ -486,8 +486,7 @@ async fn refresh_public_key(state: &AppState, force: bool) -> Result<RsaPublicKe
     let cached = state.public_key.read().await.clone();
     if force {
         let last_forced_refresh = *state.public_key_forced_refresh_at.lock().await;
-        let cooldown_active = last_forced_refresh
-            .is_some_and(|last| last.elapsed() < FORCED_KEY_REFRESH_COOLDOWN);
+        let cooldown_active = forced_key_refresh_cooldown_active(last_forced_refresh, Instant::now());
         if cooldown_active {
             if let Some((key, _)) = cached {
                 return Ok(key);
