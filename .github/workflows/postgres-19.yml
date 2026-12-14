@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -40,14 +40,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Generate Cargo.lock when missing
-        run: |
-          if [ ! -f Cargo.lock ]; then
-            cargo generate-lockfile
-          fi
-          test -s Cargo.lock
+      - name: Verify committed Cargo.lock
+        run: test -s Cargo.lock
       - name: Check formatting
-        run: cargo fmt --all && cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
       - name: Compile
         run: cargo check --locked --all-targets
       - name: Test
@@ -59,19 +55,3 @@ jobs:
           docker run --rm --network host -e PGPASSWORD="$POSTGRES_PASSWORD" postgres:19 \
             psql -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SHOW server_version_num" \
             | awk '{ if ($1 < 190000 || $1 >= 200000) exit 1; print "PostgreSQL 19 verified" }'
-      - name: Commit generated Cargo.lock to the PR branch
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_BRANCH: ${{ github.head_ref }}
-        run: |
-          if git ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then
-            echo "Cargo.lock is already tracked."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -u
-          git add Cargo.lock
-          git commit -m "build: add Cargo.lock"
-          git push origin "HEAD:${PR_BRANCH}"
