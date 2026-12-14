@@ -486,7 +486,8 @@ async fn refresh_public_key(state: &AppState, force: bool) -> Result<RsaPublicKe
     let cached = state.public_key.read().await.clone();
     if force {
         let last_forced_refresh = *state.public_key_forced_refresh_at.lock().await;
-        let cooldown_active = forced_key_refresh_cooldown_active(last_forced_refresh, Instant::now());
+        let cooldown_active =
+            forced_key_refresh_cooldown_active(last_forced_refresh, Instant::now());
         if cooldown_active {
             if let Some((key, _)) = cached {
                 return Ok(key);
@@ -527,7 +528,8 @@ async fn refresh_public_key(state: &AppState, force: bool) -> Result<RsaPublicKe
 }
 
 fn forced_key_refresh_cooldown_active(last_refresh: Option<Instant>, now: Instant) -> bool {
-    last_refresh.is_some_and(|last| now.saturating_duration_since(last) < FORCED_KEY_REFRESH_COOLDOWN)
+    last_refresh
+        .is_some_and(|last| now.saturating_duration_since(last) < FORCED_KEY_REFRESH_COOLDOWN)
 }
 
 fn stream_start_is_recent(started_at: &str, now: DateTime<Utc>) -> bool {
