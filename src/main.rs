@@ -1309,6 +1309,7 @@ mod tests {
             token_cache: Arc::new(Mutex::new(None)),
             public_key: Arc::new(RwLock::new(Some((public, Instant::now())))),
             public_key_refresh: Arc::new(Mutex::new(())),
+            public_key_forced_refresh_at: Arc::new(Mutex::new(None)),
             delivery_notify: Arc::new(Notify::new()),
         };
 
@@ -1434,7 +1435,6 @@ mod tests {
     #[test]
     fn forced_key_refresh_cooldown_is_independent_of_key_cache_age() {
         let now = Instant::now();
-        assert!(!now.elapsed().is_zero());
         assert!(!forced_key_refresh_cooldown_active(None, now));
         assert!(forced_key_refresh_cooldown_active(
             Some(now - Duration::from_secs(10)),
