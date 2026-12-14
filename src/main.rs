@@ -30,6 +30,7 @@ use tracing::{error, info, warn};
 const KICK_PUBLIC_KEY_URL: &str = "https://api.kick.com/public/v1/public-key";
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CLOCK_SKEW_SECONDS: i64 = 300;
+const FORCED_KEY_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct Config {
@@ -127,6 +128,7 @@ struct AppState {
     token_cache: Arc<Mutex<Option<CachedToken>>>,
     public_key: Arc<RwLock<Option<(RsaPublicKey, Instant)>>>,
     public_key_refresh: Arc<Mutex<()>>,
+    public_key_forced_refresh_at: Arc<Mutex<Option<Instant>>>,
     delivery_notify: Arc<Notify>,
 }
 
@@ -187,6 +189,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token_cache: Arc::new(Mutex::new(None)),
         public_key: Arc::new(RwLock::new(None)),
         public_key_refresh: Arc::new(Mutex::new(())),
+        public_key_forced_refresh_at: Arc::new(Mutex::new(None)),
         delivery_notify: Arc::new(Notify::new()),
     };
 
@@ -480,17 +483,19 @@ async fn refresh_public_key(state: &AppState, force: bool) -> Result<RsaPublicKe
     // Serialize refreshes and rate-limit forced refreshes so invalid requests cannot
     // turn signature failures into an outbound request for every webhook.
     let _refresh_guard = state.public_key_refresh.lock().await;
-    {
-        let cached = state.public_key.read().await;
-        if let Some((key, fetched_at)) = cached.as_ref() {
-            let max_age = if force {
-                Duration::from_secs(30)
-            } else {
-                Duration::from_secs(6 * 60 * 60)
-            };
-            if fetched_at.elapsed() < max_age {
-                return Ok(key.clone());
+    let cached = state.public_key.read().await.clone();
+    if force {
+        let last_forced_refresh = *state.public_key_forced_refresh_at.lock().await;
+        let cooldown_active = last_forced_refresh
+            .is_some_and(|last| last.elapsed() < FORCED_KEY_REFRESH_COOLDOWN);
+        if cooldown_active {
+            if let Some((key, _)) = cached {
+                return Ok(key);
             }
+        }
+    } else if let Some((key, fetched_at)) = cached {
+        if fetched_at.elapsed() < Duration::from_secs(6 * 60 * 60) {
+            return Ok(key);
         }
     }
     let response = state
@@ -516,7 +521,14 @@ async fn refresh_public_key(state: &AppState, force: bool) -> Result<RsaPublicKe
     let key = RsaPublicKey::from_public_key_pem(pem)
         .map_err(|e| format!("could not parse Kick public key: {e}"))?;
     *state.public_key.write().await = Some((key.clone(), Instant::now()));
+    if force {
+        *state.public_key_forced_refresh_at.lock().await = Some(Instant::now());
+    }
     Ok(key)
+}
+
+fn forced_key_refresh_cooldown_active(last_refresh: Option<Instant>, now: Instant) -> bool {
+    last_refresh.is_some_and(|last| now.saturating_duration_since(last) < FORCED_KEY_REFRESH_COOLDOWN)
 }
 
 fn stream_start_is_recent(started_at: &str, now: DateTime<Utc>) -> bool {
@@ -1417,6 +1429,21 @@ mod tests {
             .await
             .unwrap();
         pool.close().await;
+    }
+
+    #[test]
+    fn forced_key_refresh_cooldown_is_independent_of_key_cache_age() {
+        let now = Instant::now();
+        assert!(!now.elapsed().is_zero());
+        assert!(!forced_key_refresh_cooldown_active(None, now));
+        assert!(forced_key_refresh_cooldown_active(
+            Some(now - Duration::from_secs(10)),
+            now
+        ));
+        assert!(!forced_key_refresh_cooldown_active(
+            Some(now - FORCED_KEY_REFRESH_COOLDOWN),
+            now
+        ));
     }
 
     #[test]
