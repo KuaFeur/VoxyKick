@@ -46,13 +46,21 @@ shutdown() {
 }
 trap shutdown EXIT INT TERM
 
-until pg_isready -h 127.0.0.1 -p 5432 -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null 2>&1; do
+# Wait for the maintenance database first. An existing PGDATA volume may
+# have been initialized before POSTGRES_DB was configured, so the application
+# database is not guaranteed to exist even when PostgreSQL itself is healthy.
+until pg_isready -h 127.0.0.1 -p 5432 -U "$POSTGRES_USER" -d postgres >/dev/null 2>&1; do
   if ! kill -0 "$PG_PID" 2>/dev/null; then
     echo "PostgreSQL exited before becoming ready" >&2
     exit 1
   fi
   sleep 1
 done
+
+if ! "${DB_USER[@]}" psql -h 127.0.0.1 -U "$POSTGRES_USER" -d postgres -tAc \
+  "SELECT 1 FROM pg_database WHERE datname = '$POSTGRES_DB'" | grep -q 1; then
+  "${DB_USER[@]}" createdb -h 127.0.0.1 -U "$POSTGRES_USER" "$POSTGRES_DB"
+fi
 
 "${DB_USER[@]}" /usr/local/bin/voxykick &
 APP_PID=$!
