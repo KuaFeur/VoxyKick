@@ -116,7 +116,8 @@ struct AppState {
     public_key_refresh: Arc<Mutex<()>>,
     public_key_forced_refresh_at: Arc<Mutex<Option<Instant>>>,
     delivery_notify: Arc<Notify>,
-    broadcaster_notify: Arc<Notify>,
+    subscription_notify: Arc<Notify>,
+    polling_notify: Arc<Notify>,
 }
 
 #[derive(Deserialize)]
@@ -184,7 +185,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         public_key_refresh: Arc::new(Mutex::new(())),
         public_key_forced_refresh_at: Arc::new(Mutex::new(None)),
         delivery_notify: Arc::new(Notify::new()),
-        broadcaster_notify: Arc::new(Notify::new()),
+        subscription_notify: Arc::new(Notify::new()),
+        polling_notify: Arc::new(Notify::new()),
     };
 
     tokio::spawn(delivery_worker(state.clone()));
@@ -256,7 +258,8 @@ async fn add_broadcaster(
     .await
     .map_err(|err| { error!(error = %err, "could not add Kick broadcaster"); StatusCode::INTERNAL_SERVER_ERROR })?;
     state.broadcaster_ids.write().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.insert(input.broadcaster_id);
-    state.broadcaster_notify.notify_one();
+    state.subscription_notify.notify_one();
+    state.polling_notify.notify_one();
     Ok((StatusCode::ACCEPTED, Json(json!({
         "broadcaster_id": input.broadcaster_id,
         "message": "Broadcaster added; Kick webhook subscription is reconciled asynchronously."
@@ -290,7 +293,8 @@ async fn remove_broadcaster(
         .await
         .map_err(|err| { error!(error = %err, "could not remove Kick broadcaster"); StatusCode::INTERNAL_SERVER_ERROR })?;
     state.broadcaster_ids.write().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.remove(&broadcaster_id);
-    state.broadcaster_notify.notify_one();
+    state.subscription_notify.notify_one();
+    state.polling_notify.notify_one();
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -639,7 +643,7 @@ async fn polling_worker(state: AppState) {
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(interval_seconds)) => {},
-            _ = state.broadcaster_notify.notified() => {},
+            _ = state.polling_notify.notified() => {},
         }
     }
 }
@@ -876,14 +880,14 @@ async fn subscription_worker(state: AppState) {
                 retry_seconds = 15;
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(15 * 60)) => {},
-                    _ = state.broadcaster_notify.notified() => {},
+                    _ = state.subscription_notify.notified() => {},
                 }
             }
             Err(err) => {
                 warn!(error = %err, retry_seconds, "Kick subscription synchronization failed");
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(retry_seconds)) => {},
-                    _ = state.broadcaster_notify.notified() => {},
+                    _ = state.subscription_notify.notified() => {},
                 }
                 retry_seconds = (retry_seconds * 2).min(300);
             }
@@ -1422,7 +1426,8 @@ mod tests {
             public_key_refresh: Arc::new(Mutex::new(())),
             public_key_forced_refresh_at: Arc::new(Mutex::new(None)),
             delivery_notify: Arc::new(Notify::new()),
-            broadcaster_notify: Arc::new(Notify::new()),
+            subscription_notify: Arc::new(Notify::new()),
+        polling_notify: Arc::new(Notify::new()),
         };
 
         sqlx::query(
