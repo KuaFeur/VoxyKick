@@ -79,16 +79,6 @@
       "field_type": "password"
     },
     {
-      "name": "Kick Broadcaster IDs",
-      "description": "Comma-separated numeric Kick broadcaster user IDs to subscribe to and reconcile.",
-      "env_variable": "KICK_BROADCASTER_IDS",
-      "default_value": "",
-      "user_viewable": true,
-      "user_editable": true,
-      "rules": "required|string|max:131072",
-      "field_type": "text"
-    },
-    {
       "name": "Public HTTPS URL",
       "description": "Public base URL of this VoxyKick instance. Set the Kick application webhook URL to this value followed by /webhooks/kick.",
       "env_variable": "PUBLIC_URL",
@@ -116,6 +106,16 @@
       "user_viewable": false,
       "user_editable": true,
       "rules": "nullable|string|max:512",
+      "field_type": "password"
+    },
+    {
+      "name": "Management API Token",
+      "description": "Bearer token used by the Discord bot to manage tracked Kick broadcasters. Use at least 32 random characters.",
+      "env_variable": "API_TOKEN",
+      "default_value": "",
+      "user_viewable": false,
+      "user_editable": true,
+      "rules": "required|string|min:32|max:256",
       "field_type": "password"
     }
   ]
