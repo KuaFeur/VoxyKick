@@ -196,8 +196,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .route("/health", get(health))
         .route("/webhooks/kick", post(kick_webhook))
-        .route("/api/v1/broadcasters", get(list_broadcasters).post(add_broadcaster))
-        .route("/api/v1/broadcasters/{broadcaster_id}", delete(remove_broadcaster))
+        .route(
+            "/api/v1/broadcasters",
+            get(list_broadcasters).post(add_broadcaster),
+        )
+        .route(
+            "/api/v1/broadcasters/{broadcaster_id}",
+            delete(remove_broadcaster),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state);
 
@@ -222,14 +228,25 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 fn authorized(state: &AppState, headers: &HeaderMap) -> bool {
-    let Some(value) = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+    let Some(value) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
         return false;
     };
-    let Some(token) = value.strip_prefix("Bearer ") else { return false };
+    let Some(token) = value.strip_prefix("Bearer ") else {
+        return false;
+    };
     let expected = state.api_token.as_bytes();
     let supplied = token.as_bytes();
-    if expected.len() != supplied.len() { return false; }
-    expected.iter().zip(supplied).fold(0_u8, |diff, (a, b)| diff | (a ^ b)) == 0
+    if expected.len() != supplied.len() {
+        return false;
+    }
+    expected
+        .iter()
+        .zip(supplied)
+        .fold(0_u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,35 +265,54 @@ async fn add_broadcaster(
     headers: HeaderMap,
     Json(input): Json<AddBroadcaster>,
 ) -> Result<(StatusCode, Json<Value>), StatusCode> {
-    if !authorized(&state, &headers) { return Err(StatusCode::UNAUTHORIZED); }
-    if input.broadcaster_id <= 0 { return Err(StatusCode::BAD_REQUEST); }
+    if !authorized(&state, &headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if input.broadcaster_id <= 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     sqlx::query(
         "INSERT INTO kick_broadcasters (broadcaster_user_id) VALUES ($1) ON CONFLICT (broadcaster_user_id) DO NOTHING",
     )
     .bind(input.broadcaster_id)
     .execute(&state.pool)
     .await
-    .map_err(|err| { error!(error = %err, "could not add Kick broadcaster"); StatusCode::INTERNAL_SERVER_ERROR })?;
-    state.broadcaster_ids.write().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.insert(input.broadcaster_id);
+    .map_err(|err| {
+        error!(error = %err, "could not add Kick broadcaster");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    state
+        .broadcaster_ids
+        .write()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .insert(input.broadcaster_id);
     state.subscription_notify.notify_one();
     state.polling_notify.notify_one();
-    Ok((StatusCode::ACCEPTED, Json(json!({
-        "broadcaster_id": input.broadcaster_id,
-        "message": "Broadcaster added; Kick webhook subscription is reconciled asynchronously."
-    }))))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "broadcaster_id": input.broadcaster_id,
+            "message": "Broadcaster added; Kick webhook subscription is reconciled asynchronously."
+        })),
+    ))
 }
 
 async fn list_broadcasters(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<BroadcasterRecord>>, StatusCode> {
-    if !authorized(&state, &headers) { return Err(StatusCode::UNAUTHORIZED); }
+    if !authorized(&state, &headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     let rows = sqlx::query_as::<_, BroadcasterRecord>(
         "SELECT broadcaster_user_id, added_at FROM kick_broadcasters ORDER BY added_at",
     )
     .fetch_all(&state.pool)
     .await
-    .map_err(|err| { error!(error = %err, "could not list Kick broadcasters"); StatusCode::INTERNAL_SERVER_ERROR })?;
+    .map_err(|err| {
+        error!(error = %err, "could not list Kick broadcasters");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     Ok(Json(rows))
 }
 
@@ -286,13 +322,22 @@ async fn remove_broadcaster(
     axum::extract::Path(broadcaster_id): axum::extract::Path<i64>,
 ) -> Result<StatusCode, StatusCode> {
     if !authorized(&state, &headers) { return Err(StatusCode::UNAUTHORIZED); }
-    if broadcaster_id <= 0 { return Err(StatusCode::BAD_REQUEST); }
+    if broadcaster_id <= 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     sqlx::query("DELETE FROM kick_broadcasters WHERE broadcaster_user_id = $1")
         .bind(broadcaster_id)
         .execute(&state.pool)
         .await
-        .map_err(|err| { error!(error = %err, "could not remove Kick broadcaster"); StatusCode::INTERNAL_SERVER_ERROR })?;
-    state.broadcaster_ids.write().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?.remove(&broadcaster_id);
+        .map_err(|err| {
+            error!(error = %err, "could not remove Kick broadcaster");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    state
+        .broadcaster_ids
+        .write()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .remove(&broadcaster_id);
     state.subscription_notify.notify_one();
     state.polling_notify.notify_one();
     Ok(StatusCode::ACCEPTED)
@@ -403,7 +448,12 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
     if event_type == "livestream.status.updated" {
         match serde_json::from_value::<LiveStatus>(payload.clone()) {
             Ok(live)
-                if live.is_live && state.broadcaster_ids.read().map(|ids| ids.contains(&live.broadcaster.user_id)).unwrap_or(false) =>
+                if live.is_live
+                    && state
+                        .broadcaster_ids
+                        .read()
+                        .map(|ids| ids.contains(&live.broadcaster.user_id))
+                        .unwrap_or(false) =>
             {
                 if DateTime::parse_from_rfc3339(&live.started_at).is_err() {
                     warn!(%message_id, started_at = %live.started_at, "Ignoring Kick live-start event with invalid started_at");
@@ -650,8 +700,12 @@ async fn polling_worker(state: AppState) {
 
 async fn poll_active_streams(state: &AppState) -> Result<(), String> {
     let token = app_access_token(state).await?;
-    let broadcaster_ids: Vec<i64> = sqlx::query_scalar("SELECT broadcaster_user_id FROM kick_broadcasters ORDER BY broadcaster_user_id")
-        .fetch_all(&state.pool).await.map_err(|e| e.to_string())?;
+    let broadcaster_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT broadcaster_user_id FROM kick_broadcasters ORDER BY broadcaster_user_id",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
     for chunk in broadcaster_ids.chunks(100) {
         let params: Vec<(String, String)> = chunk
             .iter()
@@ -959,14 +1013,21 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
         }
     }
 
-    let desired_broadcasters: Vec<i64> = sqlx::query_scalar("SELECT broadcaster_user_id FROM kick_broadcasters ORDER BY broadcaster_user_id")
-        .fetch_all(&state.pool).await.map_err(|e| e.to_string())?;
-    let desired_set: std::collections::HashSet<i64> = desired_broadcasters.iter().copied().collect();
+    let desired_broadcasters: Vec<i64> = sqlx::query_scalar(
+        "SELECT broadcaster_user_id FROM kick_broadcasters ORDER BY broadcaster_user_id",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let desired_set: std::collections::HashSet<i64> =
+        desired_broadcasters.iter().copied().collect();
     let mut incomplete = false;
 
     // Remove remote subscriptions for broadcasters no longer managed by the bot.
-    for (broadcaster_id, subscription_id) in existing.iter().filter(|(id, _)| !desired_set.contains(*id)) {
-        let response = state.client
+    for (broadcaster_id, subscription_id) in
+        existing.iter().filter(|(id, _)| !desired_set.contains(*id))
+    {
+        let response = state
             .delete("https://api.kick.com/public/v1/events/subscriptions")
             .bearer_auth(&token)
             .query(&[("id", subscription_id)])
@@ -975,7 +1036,9 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
             .map_err(|e| format!("subscription removal for {broadcaster_id} failed: {e}"))?;
         if response.status() == StatusCode::UNAUTHORIZED {
             *state.token_cache.lock().await = None;
-            return Err("Kick rejected the cached App Access Token while removing subscriptions".into());
+            return Err(
+                "Kick rejected the cached App Access Token while removing subscriptions".into(),
+            );
         }
         if !response.status().is_success() {
             let status = response.status();
@@ -989,7 +1052,10 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
             .execute(&state.pool)
             .await
             .map_err(|e| e.to_string())?;
-        info!(broadcaster_id, subscription_id, "Removed stale Kick live-start subscription");
+        info!(
+            broadcaster_id,
+            subscription_id, "Removed stale Kick live-start subscription"
+        );
     }
     for broadcaster_id in &desired_broadcasters {
         if let Some(subscription_id) = existing.get(broadcaster_id) {
@@ -1419,7 +1485,9 @@ mod tests {
             kick_client_id: "test-client".into(),
             kick_client_secret: "test-secret".into(),
             api_token: "test-api-token-012345678901234567890123456789".into(),
-            broadcaster_ids: Arc::new(std::sync::RwLock::new([broadcaster_id].into_iter().collect())),
+            broadcaster_ids: Arc::new(std::sync::RwLock::new(
+                [broadcaster_id].into_iter().collect(),
+            )),
             public_url: "https://example.invalid".into(),
             token_cache: Arc::new(Mutex::new(None)),
             public_key: Arc::new(RwLock::new(Some((public, Instant::now())))),
