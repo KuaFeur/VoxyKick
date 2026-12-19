@@ -12,7 +12,7 @@ VoxyKick detects **only the start of a Kick livestream** and forwards a normaliz
 - Embedded PostgreSQL **19**, tuned for a low-memory single-service container (64 MB shared buffers, 20 connections); no Redis dependency.
 - Official Kick webhook receiver at `POST /webhooks/kick`.
 - Kick App Access Tokens are obtained through the client-credentials flow and refreshed automatically.
-- The service registers and reconciles `livestream.status.updated` webhook subscriptions for configured broadcaster IDs. Locally confirmed registrations remain recorded until observed in Kick's listing, preventing duplicate subscription creation when Kick accepts a POST but omits that subscription from subsequent GET listings. Signed webhook deliveries are tracked separately as proof that a subscription is actively delivering events; they do not override listing visibility.
+- The service exposes a Bearer-protected management API for adding, listing and removing broadcasters. Desired broadcaster IDs are persisted in PostgreSQL; the service registers and reconciles `livestream.status.updated` webhook subscriptions dynamically. Locally confirmed registrations remain recorded until observed in Kick's listing, preventing duplicate subscription creation when Kick accepts a POST but omits that subscription from subsequent GET listings. Signed webhook deliveries are tracked separately as proof that a subscription is actively delivering events; they do not override listing visibility.
 - Kick's published RSA public key is fetched dynamically, cached for six hours and refreshed once after a signature mismatch; it is never hard-coded.
 - Signature verification uses the exact message ID, timestamp and raw request body.
 - Stale webhook timestamps are rejected and message IDs are persisted for idempotency.
@@ -35,7 +35,7 @@ The webhook is the low-latency path. The official Kick API is also polled every 
 | `PGDATA` | No | `/home/container/data/postgres` | Persistent PostgreSQL data directory |
 | `KICK_CLIENT_ID` | Yes | — | Kick application Client ID |
 | `KICK_CLIENT_SECRET` | Yes | — | Kick application Client Secret |
-| `KICK_BROADCASTER_IDS` | Yes | — | Comma-separated numeric Kick broadcaster IDs to subscribe to and reconcile |
+| `API_TOKEN` | Yes | — | Bearer token protecting the broadcaster management API (at least 32 characters) |
 | `PUBLIC_URL` | Yes | — | Public HTTPS base URL hosting the webhook receiver |
 | `TARGET_WEBHOOK_URL` | Yes | — | HTTPS endpoint receiving normalized live-start events |
 | `TARGET_WEBHOOK_TOKEN` | No | empty | Optional Bearer token sent to the destination |
@@ -47,6 +47,20 @@ Enable webhooks in the Kick Developer application and configure its webhook URL 
 `https://YOUR_PUBLIC_HOST/webhooks/kick` (the `PUBLIC_URL` value plus `/webhooks/kick`).
 
 Both `PUBLIC_URL` and `TARGET_WEBHOOK_URL` must use HTTPS and must not contain embedded credentials. Keep the PostgreSQL data directory persistent and do not expose port 5432.
+
+## Broadcaster management API
+
+The Discord bot manages tracked broadcasters over the HTTP API. No broadcaster IDs are configured in Pelican.
+
+All routes below require `Authorization: Bearer <API_TOKEN>`.
+
+| Method | Route | Description |
+|---|---|---|
+| `POST` | `/api/v1/broadcasters` | Add a broadcaster with JSON body `{"broadcaster_id": 123456}`. |
+| `GET` | `/api/v1/broadcasters` | List tracked broadcasters. |
+| `DELETE` | `/api/v1/broadcasters/{broadcaster_id}` | Remove a broadcaster. |
+
+Add requests return `202 Accepted`; Kick webhook registration is reconciled asynchronously. The list is persisted in PostgreSQL and survives restarts.
 
 ## Outbound event
 

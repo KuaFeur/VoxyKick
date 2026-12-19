@@ -3,7 +3,7 @@ use axum::{
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -13,11 +13,11 @@ use rsa::{
     pkcs8::DecodePublicKey,
     RsaPublicKey,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use signature::Verifier;
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use sqlx::{postgres::PgPoolOptions, FromRow, PgPool};
 use std::{
     env,
     net::SocketAddr,
@@ -39,7 +39,7 @@ struct Config {
     target_token: Option<String>,
     kick_client_id: String,
     kick_client_secret: String,
-    broadcaster_ids: Vec<i64>,
+    api_token: String,
     public_url: String,
     pg_password: String,
     pg_user: String,
@@ -66,26 +66,11 @@ fn required_https_url(name: &str) -> Result<String, String> {
 
 impl Config {
     fn from_env() -> Result<Self, String> {
-        let mut broadcaster_ids = env::var("KICK_BROADCASTER_IDS")
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| {
-                let id = value
-                    .parse::<i64>()
-                    .map_err(|_| format!("invalid Kick broadcaster ID: {value}"))?;
-                if id <= 0 {
-                    return Err(format!("Kick broadcaster ID must be positive: {value}"));
-                }
-                Ok(id)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        if broadcaster_ids.len() > 10_000 {
-            return Err("KICK_BROADCASTER_IDS exceeds Kick's 10,000 subscription limit".into());
+        let api_token = env::var("API_TOKEN")
+            .map_err(|_| "API_TOKEN is required to protect the management API".to_string())?;
+        if api_token.len() < 32 {
+            return Err("API_TOKEN must contain at least 32 characters".into());
         }
-        broadcaster_ids.sort_unstable();
-        broadcaster_ids.dedup();
 
         Ok(Self {
             port: env::var("PORT")
@@ -100,7 +85,7 @@ impl Config {
                 .map_err(|_| "KICK_CLIENT_ID is required".to_string())?,
             kick_client_secret: env::var("KICK_CLIENT_SECRET")
                 .map_err(|_| "KICK_CLIENT_SECRET is required".to_string())?,
-            broadcaster_ids,
+            api_token,
             public_url: required_https_url("PUBLIC_URL")?,
             pg_password: env::var("POSTGRES_PASSWORD")
                 .map_err(|_| "POSTGRES_PASSWORD is required".to_string())?,
@@ -123,13 +108,16 @@ struct AppState {
     target_token: Option<String>,
     kick_client_id: String,
     kick_client_secret: String,
-    broadcaster_ids: Vec<i64>,
+    api_token: String,
+    broadcaster_ids: Arc<std::sync::RwLock<std::collections::HashSet<i64>>>,
     public_url: String,
     token_cache: Arc<Mutex<Option<CachedToken>>>,
     public_key: Arc<RwLock<Option<(RsaPublicKey, Instant)>>>,
     public_key_refresh: Arc<Mutex<()>>,
     public_key_forced_refresh_at: Arc<Mutex<Option<Instant>>>,
     delivery_notify: Arc<Notify>,
+    subscription_notify: Arc<Notify>,
+    polling_notify: Arc<Notify>,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +157,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     sqlx::migrate!("./migrations").run(&pool).await?;
 
+    let broadcaster_ids: std::collections::HashSet<i64> = sqlx::query_scalar(
+        "SELECT broadcaster_user_id FROM kick_broadcasters ORDER BY broadcaster_user_id",
+    )
+    .fetch_all(&pool)
+    .await?
+    .into_iter()
+    .collect();
     let state = AppState {
         pool,
         client: reqwest::Client::builder()
@@ -184,26 +179,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         target_token: config.target_token,
         kick_client_id: config.kick_client_id,
         kick_client_secret: config.kick_client_secret,
-        broadcaster_ids: config.broadcaster_ids,
+        api_token: config.api_token,
+        broadcaster_ids: Arc::new(std::sync::RwLock::new(broadcaster_ids)),
         public_url: config.public_url,
         token_cache: Arc::new(Mutex::new(None)),
         public_key: Arc::new(RwLock::new(None)),
         public_key_refresh: Arc::new(Mutex::new(())),
         public_key_forced_refresh_at: Arc::new(Mutex::new(None)),
         delivery_notify: Arc::new(Notify::new()),
+        subscription_notify: Arc::new(Notify::new()),
+        polling_notify: Arc::new(Notify::new()),
     };
 
     tokio::spawn(delivery_worker(state.clone()));
     tokio::spawn(retention_worker(state.pool.clone()));
-    if !state.broadcaster_ids.is_empty() {
-        tokio::spawn(subscription_worker(state.clone()));
-        tokio::spawn(polling_worker(state.clone()));
-    } else {
-        warn!("KICK_BROADCASTER_IDS is empty; no Kick event subscriptions will be created");
-    }
+    tokio::spawn(subscription_worker(state.clone()));
+    tokio::spawn(polling_worker(state.clone()));
     let app = Router::new()
         .route("/health", get(health))
         .route("/webhooks/kick", post(kick_webhook))
+        .route(
+            "/api/v1/broadcasters",
+            get(list_broadcasters).post(add_broadcaster),
+        )
+        .route(
+            "/api/v1/broadcasters/{broadcaster_id}",
+            delete(remove_broadcaster),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state);
 
@@ -225,6 +227,124 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
             Json(json!({"status":"degraded","service":"VoxyKick","database":"unavailable"})),
         ),
     }
+}
+
+fn authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(value) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let Some(token) = value.strip_prefix("Bearer ") else {
+        return false;
+    };
+    let expected = state.api_token.as_bytes();
+    let supplied = token.as_bytes();
+    if expected.len() != supplied.len() {
+        return false;
+    }
+    expected
+        .iter()
+        .zip(supplied)
+        .fold(0_u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
+}
+
+#[derive(Debug, Deserialize)]
+struct AddBroadcaster {
+    broadcaster_id: i64,
+}
+
+#[derive(Debug, Serialize, FromRow)]
+struct BroadcasterRecord {
+    broadcaster_user_id: i64,
+    added_at: chrono::DateTime<Utc>,
+}
+
+async fn add_broadcaster(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<AddBroadcaster>,
+) -> Result<(StatusCode, Json<Value>), StatusCode> {
+    if !authorized(&state, &headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if input.broadcaster_id <= 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    sqlx::query(
+        "INSERT INTO kick_broadcasters (broadcaster_user_id) VALUES ($1) ON CONFLICT (broadcaster_user_id) DO NOTHING",
+    )
+    .bind(input.broadcaster_id)
+    .execute(&state.pool)
+    .await
+    .map_err(|err| {
+        error!(error = %err, "could not add Kick broadcaster");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    state
+        .broadcaster_ids
+        .write()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .insert(input.broadcaster_id);
+    state.subscription_notify.notify_one();
+    state.polling_notify.notify_one();
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "broadcaster_id": input.broadcaster_id,
+            "message": "Broadcaster added; Kick webhook subscription is reconciled asynchronously."
+        })),
+    ))
+}
+
+async fn list_broadcasters(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<BroadcasterRecord>>, StatusCode> {
+    if !authorized(&state, &headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let rows = sqlx::query_as::<_, BroadcasterRecord>(
+        "SELECT broadcaster_user_id, added_at FROM kick_broadcasters ORDER BY added_at",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|err| {
+        error!(error = %err, "could not list Kick broadcasters");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(Json(rows))
+}
+
+async fn remove_broadcaster(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(broadcaster_id): axum::extract::Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    if !authorized(&state, &headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if broadcaster_id <= 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    sqlx::query("DELETE FROM kick_broadcasters WHERE broadcaster_user_id = $1")
+        .bind(broadcaster_id)
+        .execute(&state.pool)
+        .await
+        .map_err(|err| {
+            error!(error = %err, "could not remove Kick broadcaster");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    state
+        .broadcaster_ids
+        .write()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .remove(&broadcaster_id);
+    state.subscription_notify.notify_one();
+    state.polling_notify.notify_one();
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -332,7 +452,12 @@ async fn kick_webhook(State(state): State<AppState>, headers: HeaderMap, body: B
     if event_type == "livestream.status.updated" {
         match serde_json::from_value::<LiveStatus>(payload.clone()) {
             Ok(live)
-                if live.is_live && state.broadcaster_ids.contains(&live.broadcaster.user_id) =>
+                if live.is_live
+                    && state
+                        .broadcaster_ids
+                        .read()
+                        .map(|ids| ids.contains(&live.broadcaster.user_id))
+                        .unwrap_or(false) =>
             {
                 if DateTime::parse_from_rfc3339(&live.started_at).is_err() {
                     warn!(%message_id, started_at = %live.started_at, "Ignoring Kick live-start event with invalid started_at");
@@ -570,13 +695,22 @@ async fn polling_worker(state: AppState) {
                 interval_seconds = (interval_seconds * 2).min(300);
             }
         }
-        tokio::time::sleep(Duration::from_secs(interval_seconds)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(interval_seconds)) => {},
+            _ = state.polling_notify.notified() => {},
+        }
     }
 }
 
 async fn poll_active_streams(state: &AppState) -> Result<(), String> {
     let token = app_access_token(state).await?;
-    for chunk in state.broadcaster_ids.chunks(100) {
+    let broadcaster_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT broadcaster_user_id FROM kick_broadcasters ORDER BY broadcaster_user_id",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    for chunk in broadcaster_ids.chunks(100) {
         let params: Vec<(String, String)> = chunk
             .iter()
             .map(|id| ("user_id".to_string(), id.to_string()))
@@ -802,11 +936,17 @@ async fn subscription_worker(state: AppState) {
         match sync_subscriptions(&state).await {
             Ok(()) => {
                 retry_seconds = 15;
-                tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(15 * 60)) => {},
+                    _ = state.subscription_notify.notified() => {},
+                }
             }
             Err(err) => {
                 warn!(error = %err, retry_seconds, "Kick subscription synchronization failed");
-                tokio::time::sleep(Duration::from_secs(retry_seconds)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(retry_seconds)) => {},
+                    _ = state.subscription_notify.notified() => {},
+                }
                 retry_seconds = (retry_seconds * 2).min(300);
             }
         }
@@ -877,8 +1017,100 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
         }
     }
 
+    let desired_broadcasters: Vec<i64> = sqlx::query_scalar(
+        "SELECT broadcaster_user_id FROM kick_broadcasters ORDER BY broadcaster_user_id",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let desired_set: std::collections::HashSet<i64> =
+        desired_broadcasters.iter().copied().collect();
     let mut incomplete = false;
-    for broadcaster_id in &state.broadcaster_ids {
+
+    // Remove remote subscriptions for broadcasters no longer managed by the bot.
+    for (broadcaster_id, subscription_id) in
+        existing.iter().filter(|(id, _)| !desired_set.contains(*id))
+    {
+        let response = state
+            .client
+            .delete("https://api.kick.com/public/v1/events/subscriptions")
+            .bearer_auth(&token)
+            .query(&[("id", subscription_id)])
+            .send()
+            .await
+            .map_err(|e| format!("subscription removal for {broadcaster_id} failed: {e}"))?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            *state.token_cache.lock().await = None;
+            return Err(
+                "Kick rejected the cached App Access Token while removing subscriptions".into(),
+            );
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            warn!(broadcaster_id, %status, %body, "Kick refused subscription removal");
+            incomplete = true;
+            continue;
+        }
+        sqlx::query("DELETE FROM kick_subscriptions WHERE broadcaster_user_id = $1")
+            .bind(broadcaster_id)
+            .execute(&state.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        info!(
+            broadcaster_id,
+            subscription_id, "Removed stale Kick live-start subscription"
+        );
+    }
+    let locally_tracked_stale: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT broadcaster_user_id, subscription_id FROM kick_subscriptions WHERE subscription_id IS NOT NULL AND NOT (broadcaster_user_id = ANY($1))",
+    )
+    .bind(&desired_broadcasters)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    for (broadcaster_id, subscription_id) in locally_tracked_stale {
+        if existing.contains_key(&broadcaster_id) {
+            continue;
+        }
+        let response = state
+            .client
+            .delete("https://api.kick.com/public/v1/events/subscriptions")
+            .bearer_auth(&token)
+            .query(&[("id", &subscription_id)])
+            .send()
+            .await
+            .map_err(|e| format!("subscription removal for {broadcaster_id} failed: {e}"))?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            *state.token_cache.lock().await = None;
+            return Err(
+                "Kick rejected the cached App Access Token while removing subscriptions".into(),
+            );
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            warn!(
+                broadcaster_id,
+                %status,
+                %body,
+                "Kick refused removal of locally tracked subscription"
+            );
+            incomplete = true;
+            continue;
+        }
+        sqlx::query("DELETE FROM kick_subscriptions WHERE broadcaster_user_id = $1")
+            .bind(broadcaster_id)
+            .execute(&state.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        info!(
+            broadcaster_id,
+            subscription_id, "Removed locally tracked Kick live-start subscription"
+        );
+    }
+
+    for broadcaster_id in &desired_broadcasters {
         if let Some(subscription_id) = existing.get(broadcaster_id) {
             sqlx::query(
                 "INSERT INTO kick_subscriptions (broadcaster_user_id, subscription_id, last_seen_at) VALUES ($1,$2,NOW()) ON CONFLICT (broadcaster_user_id) DO UPDATE SET subscription_id=EXCLUDED.subscription_id, last_seen_at=NOW()"
@@ -1305,13 +1537,18 @@ mod tests {
             target_token: None,
             kick_client_id: "test-client".into(),
             kick_client_secret: "test-secret".into(),
-            broadcaster_ids: vec![broadcaster_id],
+            api_token: "test-api-token-012345678901234567890123456789".into(),
+            broadcaster_ids: Arc::new(std::sync::RwLock::new(
+                [broadcaster_id].into_iter().collect(),
+            )),
             public_url: "https://example.invalid".into(),
             token_cache: Arc::new(Mutex::new(None)),
             public_key: Arc::new(RwLock::new(Some((public, Instant::now())))),
             public_key_refresh: Arc::new(Mutex::new(())),
             public_key_forced_refresh_at: Arc::new(Mutex::new(None)),
             delivery_notify: Arc::new(Notify::new()),
+            subscription_notify: Arc::new(Notify::new()),
+            polling_notify: Arc::new(Notify::new()),
         };
 
         sqlx::query(
