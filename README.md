@@ -35,7 +35,7 @@ The webhook is the low-latency path. The official Kick API is also polled every 
 | `PGDATA` | No | `/home/container/data/postgres` | Persistent PostgreSQL data directory |
 | `KICK_CLIENT_ID` | Yes | — | Kick application Client ID |
 | `KICK_CLIENT_SECRET` | Yes | — | Kick application Client Secret |
-| the `kick_broadcasters` database table | Yes | — | Comma-separated numeric Kick broadcaster IDs to subscribe to and reconcile |
+| `API_TOKEN` | Yes | — | Bearer token protecting the broadcaster management API (at least 32 characters) |
 | `PUBLIC_URL` | Yes | — | Public HTTPS base URL hosting the webhook receiver |
 | `TARGET_WEBHOOK_URL` | Yes | — | HTTPS endpoint receiving normalized live-start events |
 | `TARGET_WEBHOOK_TOKEN` | No | empty | Optional Bearer token sent to the destination |
