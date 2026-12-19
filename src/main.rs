@@ -321,7 +321,9 @@ async fn remove_broadcaster(
     headers: HeaderMap,
     axum::extract::Path(broadcaster_id): axum::extract::Path<i64>,
 ) -> Result<StatusCode, StatusCode> {
-    if !authorized(&state, &headers) { return Err(StatusCode::UNAUTHORIZED); }
+    if !authorized(&state, &headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     if broadcaster_id <= 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
