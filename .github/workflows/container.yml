@@ -72,7 +72,7 @@ jobs:
             -e POSTGRES_PASSWORD=voxykick-smoke-password-123 \
             -e KICK_CLIENT_ID=smoke-client-id \
             -e KICK_CLIENT_SECRET=smoke-client-secret-123456 \
-            -e KICK_BROADCASTER_IDS= \
+            -e API_TOKEN=voxykick-smoke-api-token-12345678901234567890 \
             -e PUBLIC_URL=https://example.invalid \
             -e TARGET_WEBHOOK_URL=https://example.invalid/events \
             -p 18080:8080 voxykick:smoke
