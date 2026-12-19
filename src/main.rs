@@ -945,7 +945,36 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
 
     let desired_broadcasters: Vec<i64> = sqlx::query_scalar("SELECT broadcaster_user_id FROM kick_broadcasters ORDER BY broadcaster_user_id")
         .fetch_all(&state.pool).await.map_err(|e| e.to_string())?;
+    let desired_set: std::collections::HashSet<i64> = desired_broadcasters.iter().copied().collect();
     let mut incomplete = false;
+
+    // Remove remote subscriptions for broadcasters no longer managed by the bot.
+    for (broadcaster_id, subscription_id) in existing.iter().filter(|(id, _)| !desired_set.contains(id)) {
+        let response = state.client
+            .delete("https://api.kick.com/public/v1/events/subscriptions")
+            .bearer_auth(&token)
+            .query(&[("id", subscription_id)])
+            .send()
+            .await
+            .map_err(|e| format!("subscription removal for {broadcaster_id} failed: {e}"))?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            *state.token_cache.lock().await = None;
+            return Err("Kick rejected the cached App Access Token while removing subscriptions".into());
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            warn!(broadcaster_id, %status, %body, "Kick refused subscription removal");
+            incomplete = true;
+            continue;
+        }
+        sqlx::query("DELETE FROM kick_subscriptions WHERE broadcaster_user_id = $1")
+            .bind(broadcaster_id)
+            .execute(&state.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        info!(broadcaster_id, subscription_id, "Removed stale Kick live-start subscription");
+    }
     for broadcaster_id in &desired_broadcasters {
         if let Some(subscription_id) = existing.get(broadcaster_id) {
             sqlx::query(
