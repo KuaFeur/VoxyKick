@@ -7,8 +7,19 @@ export POSTGRES_USER="${POSTGRES_USER:-voxykick}"
 export POSTGRES_DB="${POSTGRES_DB:-voxykick}"
 
 mkdir -p "$PGDATA"
-chown postgres:postgres "$PGDATA"
-chmod 700 "$PGDATA"
+
+# Pelican/Wings normally starts containers as its unprivileged "container"
+# user. In that mode the postgres account from the base image is not visible
+# and chown/gosu postgres cannot work. Use the container's own UID for both
+# PostgreSQL and VoxyKick; the mounted server directory is owned by that UID.
+if [[ "$(id -u)" -eq 0 ]]; then
+  chown postgres:postgres "$PGDATA"
+  chmod 700 "$PGDATA"
+  DB_USER=(gosu postgres)
+else
+  chmod 700 "$PGDATA" 2>/dev/null || true
+  DB_USER=()
+fi
 
 docker-entrypoint.sh postgres \
   -c listen_addresses=127.0.0.1 \
@@ -26,7 +37,7 @@ shutdown() {
   if [[ -n "$APP_PID" ]] && kill -0 "$APP_PID" 2>/dev/null; then
     kill -TERM "$APP_PID" 2>/dev/null || true
   fi
-  gosu postgres pg_ctl -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
+  "${DB_USER[@]}" pg_ctl -D "$PGDATA" -m fast stop >/dev/null 2>&1 || true
   if [[ -n "$APP_PID" ]]; then
     wait "$APP_PID" 2>/dev/null || true
   fi
@@ -42,7 +53,7 @@ until pg_isready -h 127.0.0.1 -p 5432 -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/de
   sleep 1
 done
 
-gosu postgres /usr/local/bin/voxykick &
+"${DB_USER[@]}" /usr/local/bin/voxykick &
 APP_PID=$!
 
 # Keep the container supervised: an unexpected PostgreSQL exit must not leave
