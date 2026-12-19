@@ -23,6 +23,7 @@ fi
 
 docker-entrypoint.sh postgres \
   -c listen_addresses=127.0.0.1 \
+  -c unix_socket_directories="$PGDATA" \
   -c max_connections=20 \
   -c shared_buffers=64MB \
   -c effective_cache_size=256MB \
