@@ -1057,6 +1057,49 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
             subscription_id, "Removed stale Kick live-start subscription"
         );
     }
+    let locally_tracked_stale: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT broadcaster_user_id, subscription_id FROM kick_subscriptions WHERE subscription_id IS NOT NULL AND NOT (broadcaster_user_id = ANY($1))",
+    )
+    .bind(&desired_broadcasters)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    for (broadcaster_id, subscription_id) in locally_tracked_stale {
+        if existing.contains_key(&broadcaster_id) {
+            continue;
+        }
+        let response = state
+            .client
+            .delete("https://api.kick.com/public/v1/events/subscriptions")
+            .bearer_auth(&token)
+            .query(&[("id", &subscription_id)])
+            .send()
+            .await
+            .map_err(|e| format!("subscription removal for {broadcaster_id} failed: {e}"))?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            *state.token_cache.lock().await = None;
+            return Err(
+                "Kick rejected the cached App Access Token while removing subscriptions".into(),
+            );
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            warn!(broadcaster_id, %status, %body, "Kick refused removal of locally tracked subscription");
+            incomplete = true;
+            continue;
+        }
+        sqlx::query("DELETE FROM kick_subscriptions WHERE broadcaster_user_id = $1")
+            .bind(broadcaster_id)
+            .execute(&state.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        info!(
+            broadcaster_id,
+            subscription_id, "Removed locally tracked Kick live-start subscription"
+        );
+    }
+
     for broadcaster_id in &desired_broadcasters {
         if let Some(subscription_id) = existing.get(broadcaster_id) {
             sqlx::query(
