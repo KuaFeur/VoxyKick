@@ -949,7 +949,7 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
     let mut incomplete = false;
 
     // Remove remote subscriptions for broadcasters no longer managed by the bot.
-    for (broadcaster_id, subscription_id) in existing.iter().filter(|(id, _)| !desired_set.contains(id)) {
+    for (broadcaster_id, subscription_id) in existing.iter().filter(|(id, _)| !desired_set.contains(*id)) {
         let response = state.client
             .delete("https://api.kick.com/public/v1/events/subscriptions")
             .bearer_auth(&token)
