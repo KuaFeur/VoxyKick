@@ -1030,6 +1030,7 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
         existing.iter().filter(|(id, _)| !desired_set.contains(*id))
     {
         let response = state
+            .client
             .delete("https://api.kick.com/public/v1/events/subscriptions")
             .bearer_auth(&token)
             .query(&[("id", subscription_id)])
@@ -1087,7 +1088,12 @@ async fn sync_subscriptions(state: &AppState) -> Result<(), String> {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            warn!(broadcaster_id, %status, %body, "Kick refused removal of locally tracked subscription");
+            warn!(
+                broadcaster_id,
+                %status,
+                %body,
+                "Kick refused removal of locally tracked subscription"
+            );
             incomplete = true;
             continue;
         }
