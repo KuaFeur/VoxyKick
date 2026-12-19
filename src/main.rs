@@ -161,7 +161,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "SELECT broadcaster_user_id FROM kick_broadcasters ORDER BY broadcaster_user_id",
     )
     .fetch_all(&pool)
-    .await?;
+    .await?
+    .into_iter()
+    .collect();
     let state = AppState {
         pool,
         client: reqwest::Client::builder()
@@ -1546,7 +1548,7 @@ mod tests {
             public_key_forced_refresh_at: Arc::new(Mutex::new(None)),
             delivery_notify: Arc::new(Notify::new()),
             subscription_notify: Arc::new(Notify::new()),
-        polling_notify: Arc::new(Notify::new()),
+            polling_notify: Arc::new(Notify::new()),
         };
 
         sqlx::query(
